@@ -3175,6 +3175,27 @@ def patch_miui_framework_hiddenapi():
     dex[cust_off + 16 + 14 : cust_off + 16 + 38] = cust_inner
     log("  Patched HyperOSCustFeatureResolve.getService() to return $Default stub (tries=2 preserved, 0 NPEs).")
 
+    # Fix IHyperOSCustFeatureResolve$Default to return caller's defaultValue instead of 0/false/null.
+    # Otherwise HyperOSCustFeatureResolve.getBoolean(..., true) returns false and disables TeleService CoreModules
+    # (TelephonyCoreModule -> MiuiPhoneInterfaceManager -> "miui.radio.extphone", breaking Data/Voice SIM switching).
+    cust_default_patches = [
+        (0x319648, "12000f00", "0f030000"),  # getCustResolveBooleanFeature(String, Z)Z -> return v3
+        (0x31965c, "12000f00", "0f040000"),  # getSimCustResolveBooleanFeature(I, String, Z)Z -> return v4
+        (0x319670, "12000f00", "0f030000"),  # getCustResolveFloatFeature(String, F)F -> return v3
+        (0x319684, "12000f00", "0f040000"),  # getSimCustResolveFloatFeature(I, String, F)F -> return v4
+        (0x319698, "12000f00", "0f030000"),  # getCustResolveIntFeature(String, I)I -> return v3
+        (0x3196ac, "12000f00", "0f040000"),  # getSimCustResolveIntFeature(I, String, I)I -> return v4
+        (0x3196e8, "12001100", "11030000"),  # getCustResolveStringFeature(String, String)String -> return-object v3
+        (0x3196fc, "12001100", "11040000"),  # getSimCustResolveStringFeature(I, String, String)String -> return-object v4
+    ]
+    for m_off, exp_hex, rep_hex in cust_default_patches:
+        assert dex[m_off + 16 : m_off + 20] == bytes.fromhex(exp_hex), (
+            f"Unexpected IHyperOSCustFeatureResolve$Default bytes @ 0x{m_off:x}: "
+            f"{dex[m_off + 16 : m_off + 20].hex()}"
+        )
+        dex[m_off + 16 : m_off + 20] = bytes.fromhex(rep_hex)
+    log("  Patched IHyperOSCustFeatureResolve$Default (8 methods) to return caller defaultValue.")
+
     # Fix 4G status bar signal showing 0 bars: MiuiSignalStrengthUtils.getSignalBarNumber() -> 4 (matches 4-element thresholds & 4-bar SystemUI icons)
     sig_orig = bytes.fromhex("1b0007180100124171202e8d10000a000f00")
     assert dex[0x1ceb88 + 16 : 0x1ceb88 + 34] == sig_orig, f"Unexpected getSignalBarNumber bytes: {dex[0x1ceb88+16:0x1ceb88+34].hex()}"

@@ -5,14 +5,14 @@ Device: Xiaomi Mi A2 Lite (daisy)
 Target OS: HyperOS 4 (Android 17 / Baklava)
 Build Type: v28-Release (WebView Boot Fix, Visible LCD AOD, Native MiuiCamera + arm64)
 Maintainer: Riajul
-Build Duration: 109.55 seconds
-Build Timestamp: 2026-12-02 10:52:28 UTC
+Build Duration: 97.40 seconds
+Build Timestamp: 2026-12-02 12:04:06 UTC
 
 1. PARTITION LIMITS & SYSTEM.IMG AUDIT
 --------------------------------------------------------------------------------
 System Partition Max Size: 2,684,354,560 bytes (620,970 blocks / 2.37 GB)
-Repacked system.img Size:  2,663,923,712 bytes (2540.52 MB)
-Partition Headroom:        20,430,848 bytes (19.48 MB / 0.76% free)
+Repacked system.img Size:  2,656,747,520 bytes (2533.67 MB)
+Partition Headroom:        27,607,040 bytes (26.33 MB / 1.03% free)
 Filesystem Type:           EROFS
 Compression Algorithm:     LZ4HC (level 12)
 Filesystem Integrity:      VERIFIED (fsck.erofs passed with 0 errors)
@@ -71,10 +71,10 @@ C. Authenticity & Compliance:
   PROOF: /system/etc/fonts.xml -> NID=47818629, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
   PROOF: /system/etc/font_fallback.xml -> NID=47818364, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
   PROOF: /system/framework/service-connectivity.jar -> NID=47918170, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
-  PROOF: /system/lib64/libui.swcodec.so -> NID=61468592, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
-  PROOF: /system/lib/libui.swcodec.so -> NID=56477527, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+  PROOF: /system/lib64/libui.swcodec.so -> NID=61244136, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+  PROOF: /system/lib/libui.swcodec.so -> NID=56253029, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
   PROOF: /system/etc/media_codecs_swcodec.xml -> NID=47818486, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
-  PROOF: /system_ext/priv-app/MIUIBiometric/MIUIBiometric.apk -> NID=78817792, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+  PROOF: /system_ext/priv-app/MIUIBiometric/MIUIBiometric.apk -> NID=78593536, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
   PROOF: /product/app/MediaViewer/MediaViewer.apk -> NID=6689024, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
   PROOF: /product/app/MIUIXiaomiAccount/MIUIXiaomiAccount.apk -> NID=5643392, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
 Total Inodes Audited:      7,747
@@ -84,13 +84,13 @@ Total Unlabeled Inodes:    0 (100% compliant)
 4. FINAL DELIVERABLE ZIP
 --------------------------------------------------------------------------------
 ZIP File:                  /home/riajul/Pictures/HyperOS/HyperOS-4-Android17-daisy-Release-Final.zip
-ZIP Size:                  3,511,201,876 bytes (3348.54 MB)
+ZIP Size:                  3,504,025,684 bytes (3341.70 MB)
 ZIP Integrity:             VERIFIED (unzip -t passed with 0 CRC errors)
 
 5. SHA-256 CHECKSUMS
 --------------------------------------------------------------------------------
-ZIP:        30c30638da627922bea109aaa1fff94e7d741a0da6d2f0b11a3bda7612254701  HyperOS-4-Android17-daisy-Release-Final.zip
-system.img: f761e0cc1d5e285617424bd24615084986b9ec7a0ea05cdc0f81befcb91d6c2c  system.img
+ZIP:        ee15779ff795d0ca93f2aa4b9cf48bdbfcb3e57ed8bdbf1ccbd60a993814d2d3  HyperOS-4-Android17-daisy-Release-Final.zip
+system.img: dd2c3d290a260bd48141dfea96d097bc7fbadc972b0fba46b04774bd4cd889ce  system.img
 boot.img:   1fcb394fea357d1795c634956b7f5b773b0b8277b118151832bb68c6e63e2916  boot.img
-vendor.img: cfe2f0a23221d4ce8a08c84fefad3fa819a0a2353708a3ef275a3d5eb73632b9  vendor.img
+vendor.img: f35e92ac01c9690bae2b371e8ba8bffe113842a3bf6443f706e67611b0a90c52  vendor.img
 ================================================================================
