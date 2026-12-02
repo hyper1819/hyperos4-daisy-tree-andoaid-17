@@ -1,18 +1,18 @@
 ================================================================================
-HYPEROS 4 (ANDROID 17) XIAOMI MI A2 LITE (DAISY) - V19 BUILD REPORT
+HYPEROS 4 (ANDROID 17) XIAOMI MI A2 LITE (DAISY) - V28 BUILD REPORT
 ================================================================================
 Device: Xiaomi Mi A2 Lite (daisy)
 Target OS: HyperOS 4 (Android 17 / Baklava)
-Build Type: v21-Minimal (Exhaustive Android 17 BPF Map & Program Audit & Native Kernel 4.9 Alignment)
+Build Type: v28-Release (WebView Boot Fix, Visible LCD AOD, Native MiuiCamera + arm64)
 Maintainer: Riajul
-Build Duration: 203.94 seconds
-Build Timestamp: 2026-11-25 10:09:33 UTC
+Build Duration: 109.55 seconds
+Build Timestamp: 2026-12-02 10:52:28 UTC
 
 1. PARTITION LIMITS & SYSTEM.IMG AUDIT
 --------------------------------------------------------------------------------
-System Partition Max Size: 2,543,493,120 bytes (620,970 blocks / 2.37 GB)
-Repacked system.img Size:  2,353,889,280 bytes (2244.84 MB)
-Partition Headroom:        189,603,840 bytes (180.82 MB / 7.45% free)
+System Partition Max Size: 2,684,354,560 bytes (620,970 blocks / 2.37 GB)
+Repacked system.img Size:  2,663,923,712 bytes (2540.52 MB)
+Partition Headroom:        20,430,848 bytes (19.48 MB / 0.76% free)
 Filesystem Type:           EROFS
 Compression Algorithm:     LZ4HC (level 12)
 Filesystem Integrity:      VERIFIED (fsck.erofs passed with 0 errors)
@@ -58,27 +58,39 @@ C. Authenticity & Compliance:
 
 3. SELINUX XATTR DUMP.EROFS PROOF
 --------------------------------------------------------------------------------
-  PROOF: /system/bin/init -> NID=38519488, Inode_size=32, Xattr_size=48, security.selinux = u:object_r:init_exec:s0
-  PROOF: /system/bin/wificond -> NID=38519359, Inode_size=32, Xattr_size=52, security.selinux = u:object_r:wificond_exec:s0
-  PROOF: /system/bin/bpf_pin_aliases -> NID=38517247, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:bpfloader_exec:s0
-  PROOF: /system/apex/com.android.virt.apex -> NID=37071941, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
-  PROOF: /system/etc/fonts.xml -> NID=38653968, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
-  PROOF: /system/etc/font_fallback.xml -> NID=38653964, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
-  PROOF: /system/framework/service-connectivity.jar -> NID=38754522, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
-Total Inodes Audited:      9,520
-Total Labeled Inodes:      9,520
+  PROOF: /system/bin/init -> NID=47682254, Inode_size=32, Xattr_size=48, security.selinux = u:object_r:init_exec:s0
+  PROOF: /system/bin/bpfloader -> NID=47681919, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:bpfloader_exec:s0
+  PROOF: /system/bin/wificond -> NID=47683021, Inode_size=32, Xattr_size=52, security.selinux = u:object_r:wificond_exec:s0
+  PROOF: /system/bin/bpf_pin_aliases -> NID=47681916, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:bpfloader_exec:s0
+  PROOF: /system/bin/daisy_init_defaults.sh -> NID=47683187, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:toolbox_exec:s0
+  PROOF: /system/etc/daisy_init_defaults.sh -> NID=47818299, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+  PROOF: /system/apex/com.android.virt.apex -> NID=46362219, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+  PROOF: /product/priv-app/MIUIGalleryGlobal/MIUIGalleryGlobal.apk -> NID=26260992, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+  PROOF: /product/app/FilesGoogle/FilesGoogle.apk -> NID=538240, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+  PROOF: /product/etc/permissions/privapp-permissions-miui-gallery.xml -> NID=13962352, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+  PROOF: /system/etc/fonts.xml -> NID=47818629, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+  PROOF: /system/etc/font_fallback.xml -> NID=47818364, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+  PROOF: /system/framework/service-connectivity.jar -> NID=47918170, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+  PROOF: /system/lib64/libui.swcodec.so -> NID=61468592, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+  PROOF: /system/lib/libui.swcodec.so -> NID=56477527, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+  PROOF: /system/etc/media_codecs_swcodec.xml -> NID=47818486, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+  PROOF: /system_ext/priv-app/MIUIBiometric/MIUIBiometric.apk -> NID=78817792, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+  PROOF: /product/app/MediaViewer/MediaViewer.apk -> NID=6689024, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+  PROOF: /product/app/MIUIXiaomiAccount/MIUIXiaomiAccount.apk -> NID=5643392, Inode_size=32, Xattr_size=16, security.selinux = u:object_r:system_file:s0
+Total Inodes Audited:      7,747
+Total Labeled Inodes:      7,747
 Total Unlabeled Inodes:    0 (100% compliant)
 
 4. FINAL DELIVERABLE ZIP
 --------------------------------------------------------------------------------
 ZIP File:                  /home/riajul/Pictures/HyperOS/HyperOS-4-Android17-daisy-Release-Final.zip
-ZIP Size:                  3,216,430,502 bytes (3067.43 MB)
+ZIP Size:                  3,511,201,876 bytes (3348.54 MB)
 ZIP Integrity:             VERIFIED (unzip -t passed with 0 CRC errors)
 
 5. SHA-256 CHECKSUMS
 --------------------------------------------------------------------------------
-ZIP:        42bb6d49b6608dd60ff3f1509c15a6078235ef89e825e6bcf263b54f07fead6d  HyperOS-4-Android17-daisy-Release-Final.zip
-system.img: eed968a11609f0f1a2641f8ef39391d5bbb1141012d21810966e35c2b112af11  system.img
-boot.img:   42759758f7e246c28744c202a82128b6630cb887eb0abace5bbf51ca2d8e3c86  boot.img
-vendor.img: 22102cb85d7946b62691ccb0e24e509e7f67125a8e55c59e0e5753ebb3cec289  vendor.img
+ZIP:        30c30638da627922bea109aaa1fff94e7d741a0da6d2f0b11a3bda7612254701  HyperOS-4-Android17-daisy-Release-Final.zip
+system.img: f761e0cc1d5e285617424bd24615084986b9ec7a0ea05cdc0f81befcb91d6c2c  system.img
+boot.img:   1fcb394fea357d1795c634956b7f5b773b0b8277b118151832bb68c6e63e2916  boot.img
+vendor.img: cfe2f0a23221d4ce8a08c84fefad3fa819a0a2353708a3ef275a3d5eb73632b9  vendor.img
 ================================================================================

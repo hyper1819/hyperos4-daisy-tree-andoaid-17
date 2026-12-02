@@ -35,7 +35,7 @@ ro.build.version.all_codenames=REL
 ro.build.version.known_codenames=Base,Base11,Cupcake,Donut,Eclair,Eclair01,EclairMr1,Froyo,Gingerbread,GingerbreadMr1,Honeycomb,HoneycombMr1,HoneycombMr2,IceCreamSandwich,IceCreamSandwichMr1,JellyBean,JellyBeanMr1,JellyBeanMr2,Kitkat,KitkatWatch,Lollipop,LollipopMr1,M,N,NMr1,O,OMr1,P,Q,R,S,Sv2,Tiramisu,UpsideDownCake,VanillaIceCream,Baklava,CANARY,CinnamonBun
 ro.build.version.release_or_codename=17
 ro.build.version.release_or_preview_display=17
-ro.build.version.security_patch=2026-10-01
+ro.build.version.security_patch=2026-06-01
 ro.build.version.min_supported_target_sdk=28
 ro.build.date=Fri Nov 13 14:50:55 CST 2026
 ro.build.date.utc=1794552655
@@ -45,7 +45,7 @@ ro.build.flavor=miproduct_pandora-user
 # ro.product.cpu.abi and ro.product.cpu.abi2 are obsolete,
 # use ro.product.cpu.abilist instead.
 ro.product.cpu.abi=arm64-v8a
-ro.product.locale=zh-CN
+ro.product.locale=en-US
 ro.wifi.channels=
 # Do not try to parse description or thumbprint
 ro.build.description=pandora-user 17 CP2A.260605.016 OS4.0.8.0.XBLCNXM release-keys
@@ -101,9 +101,9 @@ bluetooth.device_id.vendor_id=0x038F
 bluetooth.device_id.product_id=0x1200
 ro.miui.vicegwsd=true
 persist.vendor.radio.hidl_dev_service=true
-ro.vendor.radio.5g=3
+ro.vendor.radio.5g=0
 ro.vendor.radio.features_common=3
-persist.vendor.radio.enable_temp_dds=true
+persist.vendor.radio.enable_temp_dds=false
 ro.vendor.radio.fastdormancy=true
 ro.vendor.audio.ring.filter=false
 persist.sys.sf_charge_anim_supported=true
@@ -118,14 +118,14 @@ persist.sys.hyper_transition_v=2
 persist.sys.element_transition_supported=true
 persist.sys.remote_to_recents=true
 screen.time.manage.multi.app=true
-vendor.zram.disable=1
+vendor.zram.disable=0
 ro.build.version.incremental=4.0.0.20.XPBCNXM.D00
 dalvik.vm.usap_pool_size_max=2
 ro.mi.os.logs.romtype=commercial
 persist.sys.perf_turbo_type=19
 remote_provisioning.enable_rkpd=true
 remote_provisioning.hostname=remoteprovisioning.googleapis.com
-remote_provisioning.strongbox.rkp_only=true
+remote_provisioning.strongbox.rkp_only=false
 persist.wm.extensions.enabled=true
 af.fast_track_multiplier=1
 audio.offload.video=true
@@ -154,7 +154,7 @@ ro.vendor.media_performance_class=0
 ro.odm.build.media_performance_class=0
 ro.vendor.perf.scroll_opt=true
 persist.sys.dynamicbuffer.max_adjust_num=1
-persist.sys.mi.prerender=true
+persist.sys.mi.prerender=false
 debug.media.video.frc=false
 debug.media.video.vpp=false
 ro.vendor.media.video.frc.support=true
@@ -190,11 +190,11 @@ persist.sys.stability.smartfocusio.v2=on
 persist.sys.stability.smartfocusio.v3=on
 persist.sys.stability.node_cache=on
 persist.sys.stability.abreuse_status=on
-persist.miui.density_v2=520
-ro.sf.lcd_sec_density=450
+persist.miui.density_v2=392
+ro.sf.lcd_sec_density=392
 ro.display.screen_type=1
 ro.display.move_frame_rate_strategy_up=false
-ro.display.enable_pwm_switch=true
+ro.display.enable_pwm_switch=false
 ro.config.miui_orientation_projection_enable=true
 ro.config.miui_activity_embedding_enable=true
 persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support=true
@@ -236,15 +236,15 @@ ro.bluetooth.finder.supported=true
 persist.sys.touch_up_boost.enable=true
 persist.sys.raise_region_sampling_prio=true
 persist.sys.perfboost_async.enable=true
-persist.sys.smartpower.display.enable=true
-persist.sys.smartpower.display_camera_fps_enable=true
+persist.sys.smartpower.display.enable=false
+persist.sys.smartpower.display_camera_fps_enable=false
 persist.sys.memory_standard.enable=true
 persist.sys.memory_standard.appheap.enable=true
 persist.sys.memory_standard.handle.time=300000
 persist.sys.usap_pool_enabled=false
 persist.sys.dynamic_usap_enabled=false
 persist.sys.activity_helper.enable=true
-persist.sys.trim_rendernode.enable=true
+persist.sys.trim_rendernode.enable=false
 persist.sys.enable_input_rtmode=true
 persist.miui.dexopt.ota=true
 dalvik.vm.systemuicompilerfilter=speed-profile
@@ -253,12 +253,12 @@ persist.sys.prestart.feedback.enable=true
 persist.sf.force_setaffinity.bigcore=0
 ro.miui.affinity.sfui=0-7
 ro.miui.affinity.sfre=0-7
-persist.sys.computility.cpulevel=1
-persist.sys.computility.gpulevel=1
+persist.sys.computility.cpulevel=2
+persist.sys.computility.gpulevel=2
 persist.sys.computility.version=2025
-persist.sys.computilityV2.cpulevel=1
-persist.sys.computilityV2.gpulevel=1
-persist.sys.computilityV2.devicelevel=1
+persist.sys.computilityV2.cpulevel=2
+persist.sys.computilityV2.gpulevel=2
+persist.sys.computilityV2.devicelevel=2
 persist.sys.computilityV2.version=2026
 persist.sys.ssru.power.switch=1
 persist.miui.gpu.partition.enable=true
@@ -279,7 +279,7 @@ persist.sys.use_mi_new_strategy=true
 persist.sys.mmms.switch=true
 persist.sys.mms.kill_fas_cached_idle=false
 persist.sys.umms.v2=true
-persist.sys.xring_extm.enable=true
+persist.sys.xring_extm.enable=false
 persist.sys.mmperf.dfx.lev=user
 persist.sys.mm.metrics.dfx.enable=true
 persist.sys.power.cpuinfostorage=true
@@ -296,7 +296,7 @@ persist.sys.turbosched.local.feature_list=wakeup
 persist.sys.turbosched.preboost=true
 persist.sys.ssru.power.cpu=1
 persist.vendor.power_telemetry_support=true
-persist.sys.hwui.enable_texture_optimize=true
+persist.sys.hwui.enable_texture_optimize=false
 persist.sys.cross_process_jump_response_opt=true
 persist.sys.mirim.component.device.codelist=2
 persist.sys.first.frame.accelerates=true
@@ -321,7 +321,7 @@ persist.sys.enhance_vkpipelinecache.enable=true
 
 
 # === Daisy Hardware, Performance & Riajul Branding Properties ===
-ro.sf.lcd_density=400
+ro.sf.lcd_density=392
 ro.surface_flinger.supports_background_blur=0
 persist.sys.background_blur_supported=false
 ro.miui.has_blur=0
@@ -362,9 +362,9 @@ ro.build.display.id=HyperOS 4 Android 17 - Mi A2 Lite by Riajul
 ro.miui.ui.version.name=4.0.0.20
 
 # === Early-Boot Unsecured ADB ===
-ro.debuggable=1
+ro.debuggable=0
 ro.adb.secure=0
-ro.secure=0
+ro.secure=1
 persist.sys.usb.config=adb
 persist.service.adb.enable=1
 
@@ -448,7 +448,7 @@ debug.renderengine.backend=skiagl
 
 renderthread.skia.reduceopstasksplitting=true
 
-debug.sf.enable_gl_backpressure=1
+debug.sf.enable_gl_backpressure=0
 
 debug.sf.latch_unsignaled=1
 
@@ -458,7 +458,7 @@ video.accelerate.hw=1
 
 ro.config.avoid_gfx_accel=false
 
-ro.vendor.qti.sys.fw.bg_apps_limit=16
+ro.vendor.qti.sys.fw.bg_apps_limit=32
 
 persist.sys.perf.gaming_mode=1
 
@@ -486,15 +486,15 @@ persist.sys.device.animation_hwui_corner_supported=false
 
 persist.sys.device.freeform_hwui_corner_supported=false
 
-debug.sf.disable_client_composition_cache=0
+debug.sf.disable_client_composition_cache=1
 
-debug.sf.predict_hwc_composition_strategy=1
+debug.sf.predict_hwc_composition_strategy=0
 
 ro.surface_flinger.has_wide_color_display=false
 
 ro.surface_flinger.has_HDR_display=false
 
-ro.surface_flinger.protected_contents=true
+ro.surface_flinger.protected_contents=false
 
 sys.use_fifo_ui=1
 
@@ -510,9 +510,9 @@ persist.vendor.radio.ignore_dom_time=1
 
 persist.vendor.radio.snapshot_enabled=1
 
-persist.vendor.radio.snapshot_timer=3
+persist.vendor.radio.snapshot_timer=15
 
-persist.vendor.radio.flexmap_type=none
+persist.vendor.radio.flexmap_type=dds
 
 ro.ril.enable.amr.wideband=1
 
@@ -520,7 +520,7 @@ ro.telephony.call_ring.delay=0
 
 ro.telephony.call_ring.multiple=false
 
-debug.stagefright.ccodec=0
+debug.stagefright.ccodec=1
 
 debug.stagefright.omx_default_rank=0
 
@@ -571,17 +571,17 @@ ro.hwui.renderer=skiagl
 
 ro.surface_flinger.use_content_detection_for_refresh_rate=false
 
-ro.hwui.texture_cache_size=32
+ro.hwui.texture_cache_size=64
 
-ro.hwui.layer_cache_size=16
+ro.hwui.layer_cache_size=32
 
-ro.hwui.r_buffer_cache_size=4
+ro.hwui.r_buffer_cache_size=8
 
-ro.hwui.path_cache_size=8
+ro.hwui.path_cache_size=16
 
-ro.hwui.gradient_cache_size=1
+ro.hwui.gradient_cache_size=2
 
-ro.hwui.drop_shadow_cache_size=3
+ro.hwui.drop_shadow_cache_size=6
 
 ro.hwui.texture_cache_flushrate=0.4
 
@@ -603,15 +603,15 @@ persist.debug.perfetto.persistent_sysui_tracing_for_bugreport=0
 
 persist.vendor.ssr.enable_ramdumps=0
 
-ro.lmk.psi_partial_stall_ms=70
+ro.lmk.psi_partial_stall_ms=150
 
-ro.lmk.psi_complete_stall_ms=500
+ro.lmk.psi_complete_stall_ms=800
 
-ro.lmk.thrashing_limit=50
+ro.lmk.thrashing_limit=100
 
 ro.lmk.thrashing_limit_decay=10
 
-ro.lmk.swap_free_low_percentage=15
+ro.lmk.swap_free_low_percentage=10
 
 ro.lmk.swap_util_max=90
 
@@ -627,6 +627,118 @@ pm.dexopt.boot-after-mainline-update=verify
 
 ro.vendor.qti.sys.fw.bservice_enable=true
 
-ro.vendor.qti.sys.fw.bservice_limit=5
+ro.vendor.qti.sys.fw.bservice_limit=16
 
 ro.vendor.qti.sys.fw.bservice_age=5000
+
+debug.sf.auto_latch_unsignaled=1
+
+debug.sf.enable_layer_caching=0
+
+debug.sf.use_phase_offsets_as_durations=1
+
+debug.sf.late.sf.duration=11500000
+
+debug.sf.late.app.duration=11000000
+
+debug.sf.early.sf.duration=13500000
+
+debug.sf.early.app.duration=13500000
+
+debug.sf.earlyGl.sf.duration=13500000
+
+debug.sf.earlyGl.app.duration=14000000
+
+debug.sf.hwc.min.duration=0
+
+ro.surface_flinger.use_context_priority=true
+
+ro.surface_flinger.enable_layer_caching=false
+
+ro.surface_flinger.uclamp.min=128
+
+ro.system.build.security_patch=2026-06-01
+
+ro.product.build.security_patch=2026-06-01
+
+ro.product.locale.language=en
+
+ro.product.locale.region=US
+
+persist.sys.locale=en-US
+
+debug.sf.enable_hwc_vds=0
+
+persist.vendor.cameraid.totalnum=3
+
+persist.vendor.camera.dual.camera=1
+
+persist.vendor.camera.aux.camera=1
+
+persist.camera.gyro.disable=0
+
+persist.sys.freeform=1
+
+persist.sys.freeform_window=1
+
+ro.config.freeform_window_management=1
+
+debug.gralloc.enable_fb_ubwc=0
+
+vendor.gralloc.enable_fb_ubwc=0
+
+persist.hwc.mdpcomp.enable=false
+
+ro.qualcomm.cabl=0
+
+ro.vendor.display.cabl=0
+
+debug.hwui.render_dirty_regions=false
+
+touch.pressure.scale=0.001
+
+windowsmgr.max_events_per_sec=150
+
+ro.min_pointer_dur=8
+
+persist.sys.scrollingcache=3
+
+vendor.gralloc.disable_ubwc=1
+
+vendor.display.disable_blit_comp=1
+
+debug.mdpcomp.maxlayer=0
+
+ro.kernel.android.checkjni=0
+
+dalvik.vm.checkjni=false
+
+ro.build.fingerprint=Xiaomi/pandora/miproduct:17/CP2A.260605.016/OS4.0.8.0.XBLCNXM:user/release-keys
+
+ro.system.build.fingerprint=Xiaomi/pandora/miproduct:17/CP2A.260605.016/OS4.0.8.0.XBLCNXM:user/release-keys
+
+ro.system_ext.build.fingerprint=Xiaomi/pandora/miproduct:17/CP2A.260605.016/OS4.0.8.0.XBLCNXM:user/release-keys
+
+ro.config.max_starting_bg=8
+
+ro.lmk.use_psi=true
+
+ro.lmk.kill_heaviest_task=false
+
+vendor.display.disable_scaler=1
+
+debug.enable.sglscale=0
+
+vendor.display.disable_skip_validate=1
+
+sdm.debug.disable_skip_validate=1
+
+dalvik.vm.heapsize=512m
+
+dalvik.vm.heapgrowthlimit=256m
+
+persist.radio.sa.user.enabled=0
+
+persist.sys.5g.indicator0=0
+
+persist.sys.5g.indicator1=0

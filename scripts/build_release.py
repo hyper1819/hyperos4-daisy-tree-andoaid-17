@@ -18,12 +18,10 @@ SYSTEM_IMG = os.path.join(WORKSPACE, "system.img")
 BOOT_IMG = os.path.join(WORKSPACE, "boot.img")
 VENDOR_IMG = os.path.join(WORKSPACE, "vendor.img")
 FINAL_ZIP = os.path.join(WORKSPACE, "HyperOS-4-Android17-daisy-Release-Final.zip")
-BUILD_REPORT = os.path.join(WORKSPACE, "v19_build_report.txt")
-CHANGES_MD = os.path.join(WORKSPACE, "v18_to_v18_changes.md")
-FINAL_ZIP = os.path.join(WORKSPACE, "HyperOS-4-Android17-daisy-Release-Final.zip")
-BUILD_REPORT = os.path.join(WORKSPACE, "v26_release_build_report.txt")
-CHANGES_MD = os.path.join(WORKSPACE, "release_v26_changes.md")
-MAX_SYSTEM_SIZE = 2543493120
+ALIAS_ZIP = os.path.join(WORKSPACE, "HyperOS-4-Android17-daisy.zip")
+BUILD_REPORT = os.path.join(WORKSPACE, "v37_release_build_report.txt")
+CHANGES_MD = os.path.join(WORKSPACE, "release_v37_changes.md")
+MAX_SYSTEM_SIZE = 2684354560
 
 def log(msg):
     print(f"[*] {msg}", flush=True)
@@ -160,11 +158,11 @@ def patch_services_jar():
                     else:
                         raise RuntimeError(f"Unexpected bytes in classes2.dex: {b1.hex()}, {b2.hex()}, {b3.hex()}")
 
-                    # Apply backlight scaling [12, 255] patch at 0x3cf3a6 in classes2.dex
-                    backlight_patch = bytes.fromhex("7110ab2008000a0013010c003510030001101301ff00371003000110281d" + "00"*56)
+                    # Apply backlight scaling [3, 255] + ARGB 0xFFBBBBBB color conversion (goto [0xa9]=0x3cf456) at 0x3cf3a6 in classes2.dex
+                    backlight_patch = bytes.fromhex("7110ab2008000a00130103003510030001101301ff00371003000110284a" + "00"*56)
                     assert len(backlight_patch) == 86, f"Invalid backlight patch len: {len(backlight_patch)}"
                     dex[0x3cf3a6:0x3cf3a6+86] = backlight_patch
-                    log("  Successfully patched classes2.dex LightsService setBrightness to map [12, 255] backlight.")
+                    log("  Successfully patched classes2.dex LightsService setBrightness to map [3, 255] ARGB backlight (~5% lower min).")
 
                     # Target 3: InputManagerService.injectInputEventToTarget at 0x35019a
                     # 39 02 1d 00 -> 28 1d 00 00 (goto +0x1d; nop) to bypass SecurityException: requires android.permission.INJECT_EVENTS
@@ -176,6 +174,37 @@ def patch_services_jar():
                         log("  classes2.dex injectInputEventToTarget is already patched.")
                     else:
                         raise RuntimeError(f"Unexpected bytes in classes2.dex at 0x35019a: {b_inject.hex()}")
+
+                    # Target 4: LocalDisplayAdapter$LocalDisplayDevice$2.setDisplayBrightness at 0x2ad182
+                    # Always route 30Hz LCD DOZE/DOZE_SUSPEND brightness to mBacklightAdapter.setBacklight
+                    # instead of skipping backlight updates into OLED-only DisplayFeatureManagerServiceStub.
+                    b_aod_bl = dex[0x2ad182:0x2ad186]
+                    assert b_aod_bl in (bytes.fromhex("39006000"), bytes.fromhex("28600000")), (
+                        f"Unexpected bytes at 0x2ad182 in classes2.dex: {b_aod_bl.hex()}"
+                    )
+                    dex[0x2ad182:0x2ad186] = bytes.fromhex("28600000")
+                    log("  Patched classes2.dex setDisplayBrightness to keep IPS LCD AOD visibly lit via mBacklightAdapter.")
+
+                    # Target 5: DisplayDeviceConfig.getDefaultDozeBrightness at 0x27d7c8
+                    # framework-res.apk has config_screenBrightnessDozeFloat=0.0f; override getter to
+                    # 0.0546875f (~14/255) so IPS LCD AOD renders clock with minimum visible backlight.
+                    b_doze_cfg = dex[0x27d7c8:0x27d7ce]
+                    assert b_doze_cfg in (bytes.fromhex("52106b1f0f00"), bytes.fromhex("1500603d0f00")), (
+                        f"Unexpected bytes at 0x27d7c8 in classes2.dex: {b_doze_cfg.hex()}"
+                    )
+                    dex[0x27d7c8:0x27d7ce] = bytes.fromhex("1500603d0f00")
+                    log("  Patched classes2.dex getDefaultDozeBrightness to 0.0546875f (~14/255) for visible LCD AOD.")
+
+                    # Target 6: DisplayAdapter.getPowerModeForState at 0x27adc2
+                    # Map STATE_DOZE_SUSPEND (3) and STATE_DOZE (1) -> POWER_MODE_NORMAL (2) instead of
+                    # kernel mdss POWER_MODE_DOZE (which forces lcd-backlight=0 on daisy IPS panel).
+                    # Leaves STATE_OFF at 0x27adca returning POWER_MODE_OFF (0).
+                    b_pwr_mode = dex[0x27adc2:0x27adc8]
+                    assert b_pwr_mode in (bytes.fromhex("12300f001210"), bytes.fromhex("12200f001220")), (
+                        f"Unexpected bytes at 0x27adc2 in classes2.dex: {b_pwr_mode.hex()}"
+                    )
+                    dex[0x27adc2:0x27adc8] = bytes.fromhex("12200f001220")
+                    log("  Patched classes2.dex getPowerModeForState (DOZE/DOZE_SUSPEND -> POWER_MODE_NORMAL) for LCD backlight.")
 
                     sha1 = hashlib.sha1(dex[32:]).digest()
                     dex[12:32] = sha1
@@ -208,12 +237,73 @@ def patch_services_jar():
                     # 38 0a 39 00 -> NOP if-eqz to fall into 'ignoring new declaration' and goto over throw
                     assert dex[0x29d454:0x29d458] == bytes.fromhex("380a3900") or dex[0x29d454:0x29d458] == bytes.fromhex("00000000"), f"Unexpected bytes in classes3.dex: {dex[0x29d454:0x29d458].hex()}"
                     dex[0x29d454:0x29d458] = bytes.fromhex("00000000")
+
+                    # Target 3 & 4: Allow MIUIBiometric (com.miui.face), MIUIAod (com.miui.aod), and TeleService (com.android.phone)
+                    # signed with HyperOS Daisy v2 cert to join sharedUserId=android.uid.system / android.uid.phone.
+                    # 3a. PackageManagerServiceUtils.canJoinSharedUserId @ 0x2db258 (140 words, tries=0):
+                    cju_base = 0x2db258
+                    assert dex[cju_base + 0x50 : cju_base + 0x52] == bytes.fromhex("0f03")
+                    assert dex[cju_base + 0x68 : cju_base + 0x6a] == bytes.fromhex("0f03")
+                    assert dex[cju_base + 0x6e : cju_base + 0x70] == bytes.fromhex("0f03")
+                    assert dex[cju_base + 0xc6 : cju_base + 0xcc] == bytes.fromhex("22014a237010")
+                    assert dex[cju_base + 0x112 : cju_base + 0x118] == bytes.fromhex("0f0328bd0f04")
+                    dex[cju_base + 0x50 : cju_base + 0x52] = bytes.fromhex("283b")  # goto +0xc6
+                    dex[cju_base + 0x68 : cju_base + 0x6a] = bytes.fromhex("282f")  # goto +0xc6
+                    dex[cju_base + 0x6e : cju_base + 0x70] = bytes.fromhex("282c")  # goto +0xc6
+                    cju_helper = bytes.fromhex(
+                        "6e108ef30a00"  # +0xc6: invoke-virtual {v10}, String.hashCode()I
+                        "0a00"          # +0xcc: move-result v0
+                        "14012e50e17c"  # +0xce: const v1, 0x7ce1502e ("com.miui.face")
+                        "32100f00"      # +0xd4: if-eq v0, v1, +0x0f (-> +0xf2)
+                        "1401050241eb"  # +0xd8: const v1, 0xeb410205 ("com.miui.aod")
+                        "32100a00"      # +0xde: if-eq v0, v1, +0x0a (-> +0xf2)
+                        "140182170c5c"  # +0xe2: const v1, 0x5c0c1782 ("com.android.phone")
+                        "32100500"      # +0xe8: if-eq v0, v1, +0x05 (-> +0xf2)
+                        "1203"          # +0xec: const/4 v3, 0
+                        "0f03"          # +0xee: return v3
+                        "0000"          # +0xf0: nop
+                        "1214"          # +0xf2: const/4 v4, 1
+                        "0f04"          # +0xf4: return v4
+                    )
+                    assert len(cju_helper) == 48  # +0xc6..+0xf6
+                    dex[cju_base + 0xc6 : cju_base + 0xf6] = cju_helper
+                    dex[cju_base + 0xf6 : cju_base + 0x114] = b"\x00" * (0x114 - 0xf6)
+
+                    # 3b. PackageManagerServiceUtils.verifySignatures @ 0x2dbc2c (324 words, tries=0):
+                    vs_base = 0x2dbc2c
+                    assert dex[vs_base + 0x1fa : vs_base + 0x1fe] == bytes.fromhex("22054c11")
+                    assert dex[vs_base + 0x232 : vs_base + 0x236] == bytes.fromhex("27052205")
+                    assert dex[vs_base + 0x284 : vs_base + 0x288] == bytes.fromhex("27050f01")
+                    # Jump divergence throw (+0x1fa) directly to compact throw/allow block at +0x234
+                    dex[vs_base + 0x1fa : vs_base + 0x1fe] = bytes.fromhex("281d0000")  # goto +0x234
+                    vs_helper = bytes.fromhex(
+                        "6e108f6f0800"  # +0x234: invoke-virtual {v8}, PackageSetting.getPackageName()
+                        "0c03"          # +0x23a: move-result-object v3
+                        "6e108ef30300"  # +0x23c: invoke-virtual {v3}, String.hashCode()I
+                        "0a06"          # +0x242: move-result v6
+                        "14072e50e17c"  # +0x244: const v7, 0x7ce1502e ("com.miui.face")
+                        "32760d00"      # +0x24a: if-eq v6, v7, +0x0d (-> +0x264)
+                        "1407050241eb"  # +0x24e: const v7, 0xeb410205 ("com.miui.aod")
+                        "32760800"      # +0x254: if-eq v6, v7, +0x08 (-> +0x264)
+                        "140782170c5c"  # +0x258: const v7, 0x5c0c1782 ("com.android.phone")
+                        "32760300"      # +0x25e: if-eq v6, v7, +0x03 (-> +0x264)
+                        "2803"          # +0x262: goto +0x03 (-> +0x268)
+                        "1201"          # +0x264: const/4 v1, 0 (signatures accepted)
+                        "0f01"          # +0x266: return v1
+                        "22054c11"      # +0x268: new-instance v5, PackageManagerException (type 0x114c)
+                        "703014694503"  # +0x26c: invoke-direct {v5, v4, v3}, PackageManagerException.<init>(ILString;)
+                        "2705"          # +0x272: throw v5
+                    )
+                    assert len(vs_helper) == 64  # +0x234..+0x274
+                    dex[vs_base + 0x234 : vs_base + 0x274] = vs_helper
+                    dex[vs_base + 0x274 : vs_base + 0x286] = b"\x00" * (0x286 - 0x274)
+
                     sha1 = hashlib.sha1(dex[32:]).digest()
                     dex[12:32] = sha1
                     adler = zlib.adler32(dex[12:]) & 0xffffffff
                     dex[8:12] = struct.pack("<I", adler)
                     data = bytes(dex)
-                    log("  Successfully patched classes3.dex InstallPackageHelper to ignore duplicate permissions without failing.")
+                    log("  Patched classes3.dex InstallPackageHelper + MIUIBiometric/MIUIAod/TeleService signature & sharedUserId support.")
                 zout.writestr(item.filename, data, compress_type=compress_type)
 
     with zipfile.ZipFile(temp_jar, "r") as ztest:
@@ -227,7 +317,7 @@ def patch_services_jar():
     log("  services.jar rebuilt and verified cleanly (all DEX entries uncompressed, 100% sorted string_ids).")
 
 
-def sign_apk_v2(apk_path):
+def sign_apk_v2(apk_path, store_dex=True):
     """Align DEX/ARSC (4B) & .so (4096B), strip stale META-INF sigs, and sign with APK Signature Scheme v2."""
     import datetime
     from cryptography import x509
@@ -250,13 +340,17 @@ def sign_apk_v2(apk_path):
                 zi.compress_type = zipfile.ZIP_STORED
                 zi.extra = b"\x00" * pad
                 zout.writestr(zi, data)
-            elif fn.endswith(".dex") or fn == "resources.arsc":
+            elif (fn.endswith(".dex") and store_dex) or fn == "resources.arsc":
                 curr = zout.fp.tell()
                 hdr_len = 30 + len(fn.encode("utf-8"))
                 pad = (4 - ((curr + hdr_len) % 4)) % 4
                 zi = zipfile.ZipInfo(fn, item.date_time)
                 zi.compress_type = zipfile.ZIP_STORED
                 zi.extra = b"\x00" * pad
+                zout.writestr(zi, data)
+            elif fn.endswith(".dex"):
+                zi = zipfile.ZipInfo(fn, item.date_time)
+                zi.compress_type = zipfile.ZIP_DEFLATED
                 zout.writestr(zi, data)
             else:
                 zi = zipfile.ZipInfo(fn, item.date_time)
@@ -308,7 +402,7 @@ def sign_apk_v2(apk_path):
 
 
 def patch_systemui_plugin():
-    log("[*] Installing & patching Pandora MIUISystemUIPlugin.apk IN-PLACE (Volume/QuickPanel ABI match, no blur, PromotedOngoing filtered)...")
+    log("[*] Installing & patching Pandora MIUISystemUIPlugin.apk IN-PLACE (Volume backdrop anti-greenscreen, compact Hyper Island, Control Center Glass UI)...")
     prod_img = os.path.join(WORKSPACE, "pandora_product/product.img")
     dst_dir = os.path.join(TARGET, "product/app/MIUISystemUIPlugin")
     apk = os.path.join(dst_dir, "MIUISystemUIPlugin.apk")
@@ -333,14 +427,15 @@ def patch_systemui_plugin():
         dex_bytes[12:32] = hashlib.sha1(dex_bytes[32:]).digest()
         struct.pack_into("<I", dex_bytes, 8, zlib.adler32(dex_bytes[12:]) & 0xffffffff)
 
-    # classes.dex (off=0x545c, sz=8658152, lh=0x542d, cd=0x17e8227): disable backdrop blur cleanly
+    # classes.dex (off=0x545c, sz=8658152, lh=0x542d, cd=0x17e8227):
+    # Keep VolumePanel backdrop blur disabled (fixes green screen on Volume dialog) while leaving Control Center glass UI intact in classes2.dex.
     c1_off, c1_size = 0x545c, 8658152
     assert apk_data[c1_off : c1_off + 4] == b"dex\n", "Pandora MIUISystemUIPlugin classes.dex magic mismatch!"
     c1 = bytearray(apk_data[c1_off : c1_off + c1_size])
     assert c1[0x4552d4 : 0x4552d4 + 18] == bytes.fromhex("540017766e10b5db00006200267612000f00")
     assert c1[0x4552f8 : 0x4552f8 + 20] == bytes.fromhex("5400177655002076380004006200267612000f00")
-    c1[0x4552d4 : 0x4552d4 + 18] = bytes.fromhex("12000f00" + "0000" * 7) # isBackdropBlurSupported -> false
-    c1[0x4552f8 : 0x4552f8 + 20] = bytes.fromhex("12000f00" + "0000" * 8) # isBlurEnabledAndSupported -> false
+    c1[0x4552d4 : 0x4552d4 + 18] = bytes.fromhex("12000f00" + "0000" * 7) # isBackdropBlurSupported -> false (VolumePanel)
+    c1[0x4552f8 : 0x4552f8 + 20] = bytes.fromhex("12000f00" + "0000" * 8) # isBlurEnabledAndSupported -> false (VolumePanel)
     fix_dex(c1)
     c1_crc = zlib.crc32(c1) & 0xffffffff
     apk_data[c1_off : c1_off + c1_size] = c1
@@ -349,21 +444,127 @@ def patch_systemui_plugin():
 
     # classes2.dex (off=0x847174, sz=7555316, lh=0x847144, cd=0x17e8266):
     # - PromotedNotificationParamUtils.isNotificationPromotedOngoing -> NOP if-nez so v1=0 returns false (0 VerifyError)
-    # - MiuiBlurUtils.isEnable -> false; BlurUtils.isBlurDisabled -> true
+    # - Preserve MiuiBlurUtils.isEnable & BlurUtils.isBlurDisabled so single-pass SF MiGaussian Glass UI works cleanly!
+    # - DynamicIslandWindowView.requestCutoutY: stop dividing cut_out_center_y by 2.0f on notch devices
     c2_off, c2_size = 0x847174, 7555316
     assert apk_data[c2_off : c2_off + 4] == b"dex\n", "Pandora MIUISystemUIPlugin classes2.dex magic mismatch!"
     c2 = bytearray(apk_data[c2_off : c2_off + c2_size])
     assert c2[0x31ac28 + 6 : 0x31ac28 + 10] == bytes.fromhex("39000300"), f"Unexpected PromotedOngoing bytes: {c2[0x31ac28:0x31ac36].hex()}"
     c2[0x31ac28 + 6 : 0x31ac28 + 10] = bytes.fromhex("00000000")
-    assert c2[0x484dc0 : 0x484dc0 + 10] == bytes.fromhex("71009fab00000a000f00")
-    c2[0x484dc0 : 0x484dc0 + 10] = bytes.fromhex("12000f00000000000000")
-    assert c2[0x3096a8 : 0x3096a8 + 6] == bytes.fromhex("5500e63c0f00")
-    c2[0x3096a8 : 0x3096a8 + 6] = bytes.fromhex("12100f000000")
+    assert c2[0x280788 : 0x280792] in (
+        bytes.fromhex("38050a0012258255c951"),
+        bytes.fromhex("38050a00000000000000"),
+    ), f"Unexpected requestCutoutY bytes: {c2[0x280788:0x280792].hex()}"
+    c2[0x28078c : 0x280792] = bytes.fromhex("000000000000")
+    # DynamicIslandBaseContentView.getFixedCutoutWidth() @ 0x2892d8:
+    # Daisy's wide notch (372px >= 100dp) moves HyperIsland below the notch (y=120), so don't add 372px blank gap in the center.
+    # Bypass CommonUtils.getIS_TABLET() check (@0x2892f4) and return sleek 40px (~16dp) center gap (@0x289304) when hasLargeNotchLikePhone() is true.
+    assert c2[0x2892e8 : 0x289314] == bytes.fromhex(
+        "6200f83c6e104e7600000a0038000b006e10b45a01000a00380005005211ab2a28056e109f5a01000a010f01"
+    ), f"Unexpected getFixedCutoutWidth bytes: {c2[0x2892e8:0x289314].hex()}"
+    c2[0x2892f4 : 0x2892f8] = bytes.fromhex("00000000")
+    c2[0x289304 : 0x289308] = bytes.fromhex("13012800")  # const/16 v1, 40
+
+    # DynamicIslandContentViewPhoneHelper.calculateBigIslandWidth() @ 0x29611c:
+    # Clamp maxWidth (v6) to min(maxWidth, 440.0f) (~180dp) instead of expanding up to 778px across status bar.
+    assert c2[0x296228 : 0x296264] == bytes.fromhex(
+        "74013a4f17000a071a086814380718001a06db6471207d0668007401364f17000a067401354f17000a077120431476000a06826614073d0ad73ec876"
+    ), f"Unexpected calculateBigIslandWidth maxWidth block: {c2[0x296228:0x296264].hex()}"
+    clamp_max = bytes.fromhex(
+        "1a086814"      # const-string v8, "DynamicIslandPhoneHelper" (required live string for 0x20C)
+        "14070000dc43"  # const v7, 440.0f (0x43dc0000)
+        "2d070607"      # cmpl-float v7, v6, v7
+        "3d070500"      # if-lez v7, +5 -> skip const (008a)
+        "14060000dc43"  # const v6, 440.0f
+    ) + b"\x00\x00" * 18
+    assert len(clamp_max) == 0x296264 - 0x296228
+    c2[0x296228 : 0x296264] = clamp_max
+    log("  Compact Hyper Island patched in MIUISystemUIPlugin classes2.dex (gap=40px, maxWidth<=440px).")
+
+    # Disable low-end throttling in DeviceUtils.isLowEndDevice() (@0x30c558) and allow Focus/HyperIsland apps in SignatureChecker.checkSignatures(S) (@0x2bb630)
+    assert c2[0x30c558 + 16 : 0x30c558 + 20] in (bytes.fromhex("63003e3d"), bytes.fromhex("12000f00"))
+    struct.pack_into("<HI", c2, 0x30c558 + 4, 0, 0)  # outs=0, debug_info_off=0
+    struct.pack_into("<I", c2, 0x30c558 + 12, 19)
+    c2[0x30c558 + 16 : 0x30c558 + 16 + 38] = bytes.fromhex("12000f00") + b"\x00" * 34
+
+    assert c2[0x2bb630 + 16 : 0x2bb630 + 20] in (bytes.fromhex("1a0029c2"), bytes.fromhex("12100f00"))
+    struct.pack_into("<HI", c2, 0x2bb630 + 4, 0, 0)  # outs=0, debug_info_off=0
+    c2[0x2bb630 + 16 : 0x2bb630 + 16 + 264] = bytes.fromhex("12100f00") + b"\x00" * 260
+    log("  Patched MIUISystemUIPlugin DeviceUtils.isLowEndDevice=false & SignatureChecker.checkSignatures=true.")
+
+    # Widen phone expanded Hyper Island popup cleanly to 320dp (0x0140 -> ~1012px with 34px side margins on 1080px screen)
+    # and make getExpandedIslandWidthDp() (@0x231ebc) return 320 unconditionally without capping to MiuiSystemUI's integer res.
+    # Keep shouldUseFixedExpandedWidth() (@0x288ca0) stock (false) so updateExpandedSize clamps cleanly to [expanded_min_width, expandedViewMaxWidth] = 320dp.
+    w_orig = bytes.fromhex("5411b9201a00b7747220c67901000c01380107006e101f1401000a01280313016c010f01")
+    w_new = bytes.fromhex("130140010f01") + b"\x00" * 30
+    assert c2[0x231ebc + 16 : 0x231ebc + 16 + 36] in (w_orig, w_new), (
+        f"Unexpected getExpandedIslandWidthDp bytes: {c2[0x231ebc+16:0x231ebc+16+36].hex()}"
+    )
+    struct.pack_into("<HI", c2, 0x231ebc + 4, 0, 0)  # outs=0, debug_info_off=0
+    c2[0x231ebc + 16 : 0x231ebc + 16 + 36] = w_new
+    for dp_off in (0x289d14, 0x28a86a):
+        assert c2[dp_off : dp_off + 2] in (b"\x6c\x01", b"\x40\x01"), (
+            f"Unexpected 364dp constant @ 0x{dp_off:x}: {c2[dp_off:dp_off+2].hex()}"
+        )
+        c2[dp_off : dp_off + 2] = b"\x40\x01"
+    log("  Patched MIUISystemUIPlugin expanded Hyper Island width (getExpandedIslandWidthDp=320, 364dp->320dp).")
+
     fix_dex(c2)
     c2_crc = zlib.crc32(c2) & 0xffffffff
     apk_data[c2_off : c2_off + c2_size] = c2
     struct.pack_into("<I", apk_data, 0x847144 + 14, c2_crc)
     struct.pack_into("<I", apk_data, 0x17e8266 + 16, c2_crc)
+
+    # resources.arsc: tighten Control Center vertical margins AND make Hyper Island compact & lowered below notch
+    with zipfile.ZipFile(apk, "r") as z:
+        arsc_info = z.getinfo("resources.arsc")
+        assert arsc_info.compress_type == zipfile.ZIP_STORED, f"Expected STORED resources.arsc, got {arsc_info.compress_type}"
+        arsc_hdr_off, arsc_sz = arsc_info.header_offset, arsc_info.file_size
+    _, _, _, _, _, _, _, _, _, arsc_nlen, arsc_elen = struct.unpack_from("<IHHHHHIIIHH", apk_data, arsc_hdr_off)
+    arsc_off = arsc_hdr_off + 30 + arsc_nlen + arsc_elen
+    arsc = bytearray(apk_data[arsc_off : arsc_off + arsc_sz])
+    cc_dimens = [
+        # (offset, expected_u32, new_u32, label)
+        (0x229314, 0x19a28f21, 0x00002001, "control_center_status_bar_padding_top default 51.27dp->32dp"),
+        (0x2457b4, 0x19a28f21, 0x00002001, "control_center_status_bar_padding_top sw340dp 51.27dp->32dp"),
+        (0x2318d4, 0x00000f01, 0x00000401, "qs_customize_button_margin_top default 15dp->4dp"),
+        (0x2462c4, 0x00000f01, 0x00000401, "qs_customize_button_margin_top sw340dp 15dp->4dp"),
+        (0x2291f4, 0x00002801, 0x00002001, "control_center_bottom_area_height default 40dp->32dp"),
+        (0x245704, 0x00002801, 0x00002001, "control_center_bottom_area_height sw340dp 40dp->32dp"),
+        (0x231794, 0x30b99921, 0x00005801, "qs_cell_height default 97.45dp->88dp"),
+        (0x246184, 0x30b99921, 0x00005801, "qs_cell_height sw340dp 97.45dp->88dp"),
+        # Compact Hyper Island sizing & spacing (sleek & narrow for 1080p Daisy notch)
+        (0x22b514, 0x00002201, 0x00001801, "island_height 34dp->24dp"),
+        (0x22b524, 0x00001801, 0x00001201, "island_height_final_height 24dp->18dp"),
+        (0x231d74, 0x00002201, 0x00001601, "small_island_width 34dp->22dp"),
+        (0x228e94, 0x00006c01, 0x00003801, "big_island_min_width 108dp->56dp"),
+        (0x22b3c4, 0x00003b01, 0x00002401, "island_area_left_fixed_width 59dp->36dp"),
+        (0x22b4c4, 0x00001f01, 0x00001601, "island_fixed_width 31dp->22dp"),
+        (0x22b3e4, 0x00000801, 0x00000401, "island_area_padding 8dp->4dp"),
+        (0x22b404, 0x00000c01, 0x00000601, "island_attribute_horizontal 12dp->6dp"),
+        (0x22b634, 0x00000401, 0x00000201, "island_space 4dp->2dp"),
+        (0x22b704, 0x00000401, 0x00000201, "island_width_extra 4dp->2dp"),
+        (0x228e64, 0x00000501, 0x00000601, "big_island_margin_top 5dp->6dp"),
+        (0x22b584, 0x00000301, 0x00000401, "island_mini_y 3dp->4dp"),
+        (0x22a094, 0x00007201, 0x00014001, "expanded_min_width 114dp->320dp"),
+    ]
+    for off, exp_v, new_v, lbl in cc_dimens:
+        cur_v = struct.unpack_from("<I", arsc, off)[0]
+        assert cur_v in (exp_v, new_v), f"Unexpected {lbl} @ 0x{off:x}: 0x{cur_v:08x}"
+        struct.pack_into("<I", arsc, off, new_v)
+    arsc_crc = zlib.crc32(arsc) & 0xffffffff
+    apk_data[arsc_off : arsc_off + arsc_sz] = arsc
+    struct.pack_into("<I", apk_data, arsc_hdr_off + 14, arsc_crc)
+    cd_pos = apk_data.find(b"PK\x01\x02", arsc_off + arsc_sz)
+    cd_updated = False
+    while cd_pos != -1:
+        fn_len = struct.unpack_from("<H", apk_data, cd_pos + 28)[0]
+        if apk_data[cd_pos + 46 : cd_pos + 46 + fn_len] == b"resources.arsc":
+            struct.pack_into("<I", apk_data, cd_pos + 16, arsc_crc)
+            cd_updated = True
+            break
+        cd_pos = apk_data.find(b"PK\x01\x02", cd_pos + 4)
+    assert cd_updated, "Missing resources.arsc CD entry in MIUISystemUIPlugin.apk!"
 
     with open(apk, "wb") as f:
         f.write(apk_data)
@@ -405,13 +606,14 @@ def patch_incallui():
 
 
 def patch_wifi_overlays():
-    log("[*] Disabling WiFi MAC randomization across product WiFi overlay APKs (Device MAC default)...")
+    log("[*] Configuring product WiFi overlay APKs (Device MAC + Daisy WCN3660B SoftAP compatibility)...")
     overlay_dir = os.path.join(TARGET, "product/overlay")
+    # Disable MAC randomization (0xadc / 0xcd8, 0xcf8) AND disable ACS/11ax/6GHz/SAE/OWE flags unsupported by MSM8953 prima driver
     targets = [
-        ("AospWifiResOverlay.apk", [0xadc]),
-        ("AospWifiResOverlay_mainline.apk", [0xadc]),
-        ("WifiResCommon_Sys.apk", [0xcd8, 0xcf8]),
-        ("WifiResCommonMainline_Sys.apk", [0xcd8, 0xcf8]),
+        ("AospWifiResOverlay.apk", [0xadc, 0xa7c, 0xa8c, 0xaac, 0xb0c]),
+        ("AospWifiResOverlay_mainline.apk", [0xadc, 0xa7c, 0xa8c, 0xaac, 0xb0c]),
+        ("WifiResCommon_Sys.apk", [0xcd8, 0xcf8, 0xb68, 0xb78, 0xb98, 0xc08, 0xc18, 0xc38, 0xc58, 0xc68, 0xc78, 0xc88, 0xc98, 0xd08, 0xd18, 0xd38]),
+        ("WifiResCommonMainline_Sys.apk", [0xcd8, 0xcf8, 0xb68, 0xb78, 0xb98, 0xc08, 0xc18, 0xc38, 0xc58, 0xc68, 0xc78, 0xc88, 0xc98, 0xd08, 0xd18, 0xd38]),
     ]
     for fn, offs in targets:
         apk = os.path.join(overlay_dir, fn)
@@ -450,9 +652,328 @@ def patch_wifi_overlays():
         assert found_cd, f"CD entry missing for {fn}!"
         with open(apk, "wb") as f:
             f.write(apk_data)
+        sign_apk_v2(apk)
         with zipfile.ZipFile(apk, "r") as z:
             assert z.testzip() is None, f"{fn} testzip failed!"
-        log(f"  Patched {fn} (Device MAC forced, CRC=0x{new_crc:08x}).")
+        log(f"  Patched & v2-signed {fn} (Device MAC forced, CRC=0x{new_crc:08x}).")
+
+
+def patch_tethering_overlay():
+    """Disable BPF tethering offload in NcmTetheringResCommon_Sys.apk for Linux Kernel 4.9 SoftAP compatibility."""
+    log("[*] Patching NcmTetheringResCommon_Sys.apk to disable BPF tethering offload (Kernel 4.9 Hotspot fix)...")
+    apk = os.path.join(TARGET, "product/overlay/NcmTetheringResCommon_Sys.apk")
+    prod_img = os.path.join(WORKSPACE, "pandora_product/product.img")
+    assert os.path.exists(prod_img), f"Missing {prod_img}!"
+    tmp_apk = apk + ".raw_tmp"
+    with open(tmp_apk, "wb") as out:
+        subprocess.check_call(
+            ["dump.erofs", "--cat", "--path=/overlay/NcmTetheringResCommon_Sys.apk", prod_img],
+            stdout=out,
+            stderr=subprocess.DEVNULL,
+        )
+    os.replace(tmp_apk, apk)
+
+    with zipfile.ZipFile(apk, "r") as zin:
+        arsc = bytearray(zin.read("resources.arsc"))
+        manifest = zin.read("AndroidManifest.xml")
+
+    # Build clean ARSC adding bool type (tid=2) with config_tether_enable_bpf_offload=false
+    def enc_u8_str(s):
+        b = s.encode("utf-8")
+        def el(n): return bytes([n]) if n < 0x80 else bytes([0x80 | (n >> 8), n & 0xff])
+        return el(len(s)) + el(len(b)) + b + b"\x00"
+
+    def make_utf8_pool(strs):
+        blob = bytearray()
+        offs = []
+        for s in strs:
+            offs.append(len(blob))
+            blob += enc_u8_str(s)
+        sstart = 28 + len(strs) * 4
+        while (sstart + len(blob)) % 4 != 0:
+            blob += b"\x00"
+        cs = sstart + len(blob)
+        return struct.pack("<HHIIIIII", 0x0001, 28, cs, len(strs), 0, 0x100, sstart, 0) + struct.pack(f"<{len(strs)}I", *offs) + blob
+
+    def make_utf16_pool(strs):
+        blob = bytearray()
+        offs = []
+        for s in strs:
+            offs.append(len(blob))
+            b = s.encode("utf-16le")
+            blob += struct.pack("<H", len(s)) + b + b"\x00\x00"
+        sstart = 28 + len(strs) * 4
+        while (sstart + len(blob)) % 4 != 0:
+            blob += b"\x00"
+        cs = sstart + len(blob)
+        return struct.pack("<HHIIIIII", 0x0001, 28, cs, len(strs), 0, 0, sstart, 0) + struct.pack(f"<{len(strs)}I", *offs) + blob
+
+    # Original chunks: global_pool @ 12 (40B), pkg @ 0x34 (hdr 288B), old_type_pool @ 0x154 (48B), old_key_pool @ 0x184 (60B), rest @ 0x1c0..
+    assert len(arsc) == 584 and struct.unpack_from("<H", arsc, 0x34)[0] == 0x0200
+    pkg_hdr = bytearray(arsc[0x34 : 0x34 + 288])
+    old_rest = bytes(arsc[0x1c0:])
+    new_type_pool = make_utf16_pool(["array", "bool"])
+    new_key_pool = make_utf8_pool(["config_tether_ncm_regexs", "config_tether_enable_bpf_offload"])
+
+    # TypeSpec tid=2 (1 entry) + Type tid=2 (1 entry: config_tether_enable_bpf_offload = false)
+    typespec2 = struct.pack("<HHIBBBBII", 0x0202, 16, 20, 2, 0, 0, 0, 1, 0)
+    type2_hdr = bytearray(84)
+    struct.pack_into("<HHIBBBBIII", type2_hdr, 0, 0x0201, 84, 104, 2, 0, 0, 0, 1, 88, 64)
+    type2 = bytes(type2_hdr) + struct.pack("<I", 0) + struct.pack("<HHIHBBI", 8, 0, 1, 8, 0, 0x12, 0x00000000)
+
+    new_pkg_cs = 288 + len(new_type_pool) + len(new_key_pool) + len(old_rest) + len(typespec2) + len(type2)
+    struct.pack_into("<I", pkg_hdr, 4, new_pkg_cs)
+    struct.pack_into("<I", pkg_hdr, 268, 288)
+    struct.pack_into("<I", pkg_hdr, 272, 2)
+    struct.pack_into("<I", pkg_hdr, 276, 288 + len(new_type_pool))
+    struct.pack_into("<I", pkg_hdr, 280, 2)
+
+    new_arsc = bytearray(arsc[:0x34]) + pkg_hdr + new_type_pool + new_key_pool + old_rest + typespec2 + type2
+    struct.pack_into("<I", new_arsc, 4, len(new_arsc))
+
+    tmp = apk + ".teth_tmp"
+    with zipfile.ZipFile(tmp, "w") as zout:
+        zi_a = zipfile.ZipInfo("resources.arsc")
+        zi_a.compress_type = zipfile.ZIP_STORED
+        zout.writestr(zi_a, bytes(new_arsc))
+        zi_m = zipfile.ZipInfo("AndroidManifest.xml")
+        zi_m.compress_type = zipfile.ZIP_DEFLATED
+        zout.writestr(zi_m, manifest)
+    os.replace(tmp, apk)
+    sign_apk_v2(apk)
+    os.chmod(apk, 0o644)
+    with zipfile.ZipFile(apk, "r") as zchk:
+        assert zchk.testzip() is None and b"config_tether_enable_bpf_offload" in zchk.read("resources.arsc")
+    log("  NcmTetheringResCommon_Sys.apk patched & v2-signed (config_tether_enable_bpf_offload=false).")
+
+
+def patch_miui_wifi_service():
+    """Keep Hotspot notification persistent in HyperIsland until SoftAP is turned off."""
+    log("[*] Patching miui-wifi-service.jar for persistent Hotspot HyperIsland...")
+    src_jar = os.path.join(WORKSPACE, "pandora_extracted/system_ext/framework/miui-wifi-service.jar")
+    dst_jar = os.path.join(TARGET, "system_ext/framework/miui-wifi-service.jar")
+    assert os.path.exists(src_jar), f"Missing {src_jar}!"
+    shutil.copyfile(src_jar, dst_jar)
+    os.chmod(dst_jar, 0o644)
+
+    fw_oat_root = os.path.join(TARGET, "system_ext/framework/oat")
+    if os.path.isdir(fw_oat_root):
+        for arch in os.listdir(fw_oat_root):
+            arch_dir = os.path.join(fw_oat_root, arch)
+            if os.path.isdir(arch_dir):
+                for fn in os.listdir(arch_dir):
+                    if fn.startswith("miui-wifi-service."):
+                        os.unlink(os.path.join(arch_dir, fn))
+
+    with zipfile.ZipFile(dst_jar, "r") as zin:
+        c_info = zin.getinfo("classes.dex")
+        assert c_info.compress_type == zipfile.ZIP_STORED, f"Expected ZIP_STORED classes.dex, got {c_info.compress_type}"
+        lh_off, c_size = c_info.header_offset, c_info.file_size
+
+    with open(dst_jar, "rb") as f:
+        jar_data = bytearray(f.read())
+
+    nlen, elen = struct.unpack_from("<HH", jar_data, lh_off + 26)
+    c_off = lh_off + 30 + nlen + elen
+    dex = bytearray(jar_data[c_off : c_off + c_size])
+    assert dex[:4] == b"dex\n", "miui-wifi-service.jar classes.dex offset mismatch!"
+
+    # Patch both Qualcomm (com.android.server.wifi.sap.MiuiWifiAp*) and Aml (com.android.server.wifi.global.sap.AmlMiuiWifiAp*):
+    # 1) Never clear notification in onClientsChanged when clients == 0.
+    # 2) Bypass early-return gates in showSoftApClientsNotification(IZZZ) so focusProtocolVersion >= 3
+    #    always invokes showSoftApClientsNotification(null, clientsNum, 5, true) whenever isShowNotification is true.
+    # 3) Force "reopen": "reopen", timeout = 30000s (~8.3h), and dismissIsland = false in updateNotificationExtraForOS3.
+    variants = [
+        (
+            "MiuiWifiApNotificationManager",
+            0x222da8, 0x1ca, "6e1021410700",
+            0x225fac, "6e1025410000280f14056f030f116e20", "2741",
+            0x22665c,
+        ),
+        (
+            "AmlMiuiWifiApNotificationManager",
+            0x1d1da0, 0x1ab, "6e10c8340700",
+            0x1d3f58, "6e10cc340000280f14056f030f116e20", "ce34",
+            0x1d4608,
+        ),
+    ]
+    for name, cc_off, cc_pos, cc_hex, ss_off, ss_prefix, mid_le, up_off in variants:
+        m0 = cc_off + 16
+        assert dex[m0 + cc_pos * 2 : m0 + (cc_pos + 3) * 2] == bytes.fromhex(cc_hex), f"Unexpected {name} clear @ 0x{cc_pos:x}"
+        dex[m0 + cc_pos * 2 : m0 + (cc_pos + 3) * 2] = b"\x00" * 6
+
+        m1 = ss_off + 16
+        assert dex[m1 + 0x1d6 * 2 : m1 + 0x1dd * 2] == bytes.fromhex("3801070039210500392003002862"), f"Unexpected {name} gate @ 0x1d6"
+        dex[m1 + 0x1d6 * 2 : m1 + 0x1dd * 2] = b"\x00" * 14
+        assert dex[m1 + 0x1ff * 2 : m1 + 0x201 * 2] == bytes.fromhex("38213e00"), f"Unexpected {name} showChanged @ 0x1ff"
+        dex[m1 + 0x1ff * 2 : m1 + 0x201 * 2] = b"\x00" * 4
+        assert dex[m1 + 0x209 * 2 : m1 + 0x20b * 2] == bytes.fromhex("38011900"), f"Unexpected {name} reason @ 0x209"
+        dex[m1 + 0x209 * 2 : m1 + 0x20b * 2] = bytes.fromhex("28190000")
+        assert dex[m1 + 0x229 * 2 : m1 + 0x22b * 2] == bytes.fromhex("38050600"), f"Unexpected {name} if-eqz @ 0x229"
+        dex[m1 + 0x229 * 2 : m1 + 0x22b * 2] = bytes.fromhex("38051400")
+        assert dex[m1 + 0x22b * 2 : m1 + 0x22b * 2 + 16] == bytes.fromhex(ss_prefix), f"Unexpected {name} @ 0x22b"
+        patch_call = bytes.fromhex(f"08001f00120102022000125312146e54{mid_le}1032") + b"\x00" * 16
+        assert len(patch_call) == 36
+        dex[m1 + 0x22b * 2 : m1 + 0x23d * 2] = patch_call
+
+        m2 = up_off + 16
+        assert dex[m2 + 0x4d * 2 : m2 + 0x4f * 2] == bytes.fromhex("381e1500"), f"Unexpected {name} reopen @ 0x4d"
+        dex[m2 + 0x4d * 2 : m2 + 0x4f * 2] = b"\x00\x00\x00\x00"
+        assert dex[m2 + 0x73 * 2 : m2 + 0x75 * 2] == bytes.fromhex("1306d002"), f"Unexpected {name} timeout @ 0x73"
+        dex[m2 + 0x73 * 2 : m2 + 0x75 * 2] = bytes.fromhex("13063075")
+        assert dex[m2 + 0xae * 2 : m2 + 0xb0 * 2] == bytes.fromhex("02062100"), f"Unexpected {name} dismissIsland @ 0xae"
+        dex[m2 + 0xae * 2 : m2 + 0xb0 * 2] = bytes.fromhex("12060000")
+
+    dex[12:32] = hashlib.sha1(dex[32:]).digest()
+    struct.pack_into("<I", dex, 8, zlib.adler32(dex[12:]) & 0xffffffff)
+    c_crc = zlib.crc32(dex) & 0xffffffff
+    jar_data[c_off : c_off + c_size] = dex
+    struct.pack_into("<I", jar_data, lh_off + 14, c_crc)
+
+    pos, cd_updated = 0, False
+    while True:
+        pos = jar_data.find(b"PK\x01\x02", pos)
+        if pos == -1:
+            break
+        fn_len = struct.unpack_from("<H", jar_data, pos + 28)[0]
+        if jar_data[pos + 46 : pos + 46 + fn_len] == b"classes.dex":
+            struct.pack_into("<I", jar_data, pos + 16, c_crc)
+            cd_updated = True
+            break
+        pos += 4
+    assert cd_updated, "classes.dex CD header missing in miui-wifi-service.jar!"
+
+    with open(dst_jar, "wb") as f:
+        f.write(jar_data)
+    with zipfile.ZipFile(dst_jar, "r") as zchk:
+        assert zchk.testzip() is None, "miui-wifi-service.jar testzip failed!"
+        verify_dex_bytes(zchk.read("classes.dex"), "miui-wifi-service.jar:classes.dex")
+    log("  miui-wifi-service.jar patched & verified cleanly (persistent Hotspot HyperIsland).")
+
+
+def install_gallery_and_files():
+    """Add Xiaomi Gallery and Google Files as system apps."""
+    log("[*] Installing Xiaomi Gallery & Google Files into /product...")
+
+    # 1. Xiaomi Gallery -> /product/priv-app/MIUIGalleryGlobal + privapp permissions XML
+    src_gal = os.path.join(WORKSPACE, "prebuilt_apps/MIUIGalleryGlobal/MIUIGalleryGlobal.apk")
+    assert os.path.exists(src_gal), f"Missing {src_gal}!"
+    dst_gal_dir = os.path.join(TARGET, "product/priv-app/MIUIGalleryGlobal")
+    shutil.rmtree(os.path.join(dst_gal_dir, "oat"), ignore_errors=True)
+    os.makedirs(dst_gal_dir, exist_ok=True)
+    os.chmod(dst_gal_dir, 0o755)
+    dst_gal = os.path.join(dst_gal_dir, "MIUIGalleryGlobal.apk")
+    shutil.copyfile(src_gal, dst_gal)
+    os.chmod(dst_gal, 0o644)
+    with zipfile.ZipFile(dst_gal, "r") as z:
+        assert z.testzip() is None, "MIUIGalleryGlobal.apk testzip failed!"
+
+    perm_xml = os.path.join(TARGET, "product/etc/permissions/privapp-permissions-miui-gallery.xml")
+    os.makedirs(os.path.dirname(perm_xml), exist_ok=True)
+    with open(perm_xml, "w", encoding="utf-8") as f:
+        f.write(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<permissions>\n'
+            '    <privapp-permissions package="com.miui.gallery">\n'
+            '        <permission name="android.permission.WRITE_MEDIA_STORAGE"/>\n'
+            '        <permission name="android.permission.INTERACT_ACROSS_USERS"/>\n'
+            '        <permission name="android.permission.WRITE_SECURE_SETTINGS"/>\n'
+            '        <permission name="android.permission.START_FOREGROUND_SERVICES_FROM_BACKGROUND"/>\n'
+            '    </privapp-permissions>\n'
+            '</permissions>\n'
+        )
+    os.chmod(perm_xml, 0o644)
+
+    # 2. Google Files -> /product/app/FilesGoogle (base + splits + native libs)
+    src_files_dir = os.path.join(WORKSPACE, "prebuilt_apps/FilesGoogle")
+    assert os.path.isdir(src_files_dir), f"Missing {src_files_dir}!"
+    dst_files_dir = os.path.join(TARGET, "product/app/FilesGoogle")
+    shutil.rmtree(dst_files_dir, ignore_errors=True)
+    os.makedirs(dst_files_dir, exist_ok=True)
+    os.chmod(dst_files_dir, 0o755)
+    for apk_name in ("FilesGoogle.apk", "split_config.arm64_v8a.apk", "split_config.en.apk", "split_config.xxhdpi.apk"):
+        sp = os.path.join(src_files_dir, apk_name)
+        dp = os.path.join(dst_files_dir, apk_name)
+        assert os.path.exists(sp), f"Missing {sp}!"
+        shutil.copyfile(sp, dp)
+        os.chmod(dp, 0o644)
+        with zipfile.ZipFile(dp, "r") as z:
+            assert z.testzip() is None, f"FilesGoogle {apk_name} testzip failed!"
+    src_lib = os.path.join(src_files_dir, "lib/arm64")
+    dst_lib_root = os.path.join(dst_files_dir, "lib")
+    dst_lib = os.path.join(dst_lib_root, "arm64")
+    os.makedirs(dst_lib, exist_ok=True)
+    os.chmod(dst_lib_root, 0o755)
+    os.chmod(dst_lib, 0o755)
+    for so_name in sorted(os.listdir(src_lib)):
+        if so_name.endswith(".so"):
+            shutil.copyfile(os.path.join(src_lib, so_name), os.path.join(dst_lib, so_name))
+            os.chmod(os.path.join(dst_lib, so_name), 0o644)
+    log("  Installed MIUIGalleryGlobal & FilesGoogle cleanly into /product.")
+
+
+def patch_teleservice():
+    """Patch TeleService.apk to eliminate main-thread QcrilMsgTunnel OEM RIL hook ANRs (fixes SIM/signal/data drops)."""
+    log("[*] Patching TeleService.apk (neutralize blocking XtsApp/ModemDumpServiceConfig/ModemUtils OEM RIL hooks)...")
+    apk = os.path.join(TARGET, "system/priv-app/TeleService/TeleService.apk")
+    src_apk = os.path.join(WORKSPACE, "pandora_extracted/system/system/priv-app/TeleService/TeleService.apk")
+    oat_dir = os.path.join(TARGET, "system/priv-app/TeleService/oat")
+    assert os.path.exists(src_apk), f"Missing {src_apk}!"
+    if os.path.exists(oat_dir):
+        shutil.rmtree(oat_dir, ignore_errors=True)
+    shutil.copyfile(src_apk, apk)
+
+    def patch_ret_const(dex, coff, exp_prefix_hex, val_hex):
+        regs, ins, outs, tries, dbg, isz = struct.unpack_from("<HHHHII", dex, coff)
+        assert tries == 0, f"Unexpected tries={tries} at 0x{coff:x}"
+        body = coff + 16
+        ep = bytes.fromhex(exp_prefix_hex)
+        assert dex[body : body + len(ep)] == ep, f"Unexpected TeleService bytes @ 0x{coff:x}: {dex[body:body+8].hex()}"
+        struct.pack_into("<HI", dex, coff + 4, 0, 0)  # outs=0, debug_info_off=0
+        rep = bytes.fromhex(val_hex)
+        dex[body : body + isz * 2] = rep + b"\x00" * (isz * 2 - len(rep))
+
+    tmp = apk + ".ts_tmp"
+    with zipfile.ZipFile(apk, "r") as zin, zipfile.ZipFile(tmp, "w") as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            compress_type = zipfile.ZIP_STORED if item.filename.endswith(".dex") else item.compress_type
+            if item.filename == "classes.dex":
+                c1 = bytearray(data)
+                patch_ret_const(c1, 0x3da27c, "1a00ecf371108d85", "12000f00")  # XtsApp.isXtsSupported() -> false
+                patch_ret_const(c1, 0x40d88c, "12001100", "1101")              # ISettingsModule.handleIpCall() -> return original Uri v1 (fixes "Invalid number")
+                patch_ret_const(c1, 0x624184, "1b006c3101001a01", "0e00")      # ModemDumpServiceConfig.startService() -> void
+                # Fix Data SIM switch crash: MobileNetworkSettingsFragment.changeDefaultDataSim() calls
+                # MiuiAisSimLockManager.getInstance().isRestricted(phone) without null-check (NPE when AIS lock disabled).
+                ais_off = 0x4763d8
+                ais_exp = bytes.fromhex("7100cb6200000c026e20cd6282000a02")
+                assert c1[ais_off : ais_off + 16] == ais_exp, f"Unexpected changeDefaultDataSim bytes @ 0x{ais_off:x}: {c1[ais_off:ais_off+16].hex()}"
+                c1[ais_off : ais_off + 16] = bytes.fromhex("1202" + "00" * 14)  # const/4 v2, 0 + nops -> if-eqz v2 skips AIS dialog
+                c1[12:32] = hashlib.sha1(c1[32:]).digest()
+                c1[8:12] = struct.pack("<I", zlib.adler32(c1[12:]) & 0xffffffff)
+                data = bytes(c1)
+            elif item.filename == "classes2.dex":
+                c2 = bytearray(data)
+                patch_ret_const(c2, 0xbb618, "130097006e209d0f", "12100f00")  # MiRilHook.getXiaomiManufacturerId() -> 1
+                patch_ret_const(c2, 0xb1a20, "130096006e209d0f", "12000f00")  # MiRilHook.isHalDecoupled() -> false
+                # ModemUtils.isHalDecoupled(Z) -> false; ModemUtils.getManufacturerId() & (I) -> 1 (non-blocking)
+                patch_ret_const(c2, 0xd04e0, "3901180022012105", "12000f00")
+                patch_ret_const(c2, 0xd09e4, "1a0060641a012506", "12100f00")
+                patch_ret_const(c2, 0xd0aac, "600002091a01f141", "12100f00")
+                c2[12:32] = hashlib.sha1(c2[32:]).digest()
+                c2[8:12] = struct.pack("<I", zlib.adler32(c2[12:]) & 0xffffffff)
+                data = bytes(c2)
+            zi = zipfile.ZipInfo(item.filename, item.date_time)
+            zi.compress_type = item.compress_type
+            zout.writestr(zi, data)
+    os.replace(tmp, apk)
+    sign_apk_v2(apk, store_dex=False)
+    os.chmod(apk, 0o644)
+    with zipfile.ZipFile(apk, "r") as z:
+        assert z.testzip() is None, "TeleService.apk testzip failed!"
+        for fn in ("classes.dex", "classes2.dex"):
+            verify_dex_bytes(z.read(fn), f"TeleService:{fn}")
+    log("  TeleService.apk patched & v2-signed cleanly (0 blocking OEM RIL hooks).")
 
 
 def restore_wallpaper_picker():
@@ -467,12 +988,13 @@ def restore_wallpaper_picker():
         shutil.rmtree(oat_dir, ignore_errors=True)
     shutil.copyfile(src_apk, dst_apk)
     os.chmod(dst_apk, 0o644)
+
     with zipfile.ZipFile(dst_apk, "r") as z:
         assert z.testzip() is None, "GoogleWallpaper.apk testzip failed!"
     log(f"  Installed GoogleWallpaper.apk ({os.path.getsize(dst_apk):,} bytes).")
 
 def patch_settings_apk():
-    log("[*] Patching Pandora Settings.apk in-place (fix WifiConfigController2 mPrivacySettingsSpinner NPE)...")
+    log("[*] Patching Pandora Settings.apk in-place (Spinner NPE, hide Adaptive refresh rate pro, Active visual perception & Xiaomi account)...")
     apk = os.path.join(TARGET, "system_ext/priv-app/Settings/Settings.apk")
     oat_dir = os.path.join(TARGET, "system_ext/priv-app/Settings/oat")
     src_apk = os.path.join(WORKSPACE, "pandora_extracted/system_ext/priv-app/Settings/Settings.apk")
@@ -485,45 +1007,111 @@ def patch_settings_apk():
         apk_data = bytearray(f.read())
 
     with zipfile.ZipFile(apk, "r") as z:
-        info = z.getinfo("classes4.dex")
-        assert info.compress_type == zipfile.ZIP_STORED, f"Expected STORED classes4.dex, got {info.compress_type}"
-        hdr_off = info.header_offset
-        c4_sz = info.file_size
+        dex_infos = {}
+        for dname in ("classes.dex", "classes2.dex", "classes3.dex", "classes4.dex"):
+            info = z.getinfo(dname)
+            assert info.compress_type == zipfile.ZIP_STORED, f"Expected STORED {dname}, got {info.compress_type}"
+            dex_infos[dname] = (info.header_offset, info.file_size)
 
-    _, _, _, _, _, _, _, _, _, nlen, elen = struct.unpack_from("<IHHHHHIIIHH", apk_data, hdr_off)
-    c4_off = hdr_off + 30 + nlen + elen
-    c4 = bytearray(apk_data[c4_off : c4_off + c4_sz])
-    assert c4[:8] == b"dex\n039\x00", f"Unexpected DEX magic: {c4[:8]}"
+    def patch_stored_dex(dname, mutator):
+        hdr_off, d_sz = dex_infos[dname]
+        _, _, _, _, _, _, _, _, _, nlen, elen = struct.unpack_from("<IHHHHHIIIHH", apk_data, hdr_off)
+        d_off = hdr_off + 30 + nlen + elen
+        dex = bytearray(apk_data[d_off : d_off + d_sz])
+        assert dex[:4] == b"dex\n", f"Unexpected DEX magic in {dname}: {dex[:8]}"
+        mutator(dex)
+        dex[12:32] = hashlib.sha1(dex[32:]).digest()
+        dex[8:12] = struct.pack("<I", zlib.adler32(dex[12:]) & 0xffffffff)
+        d_crc = zlib.crc32(dex) & 0xffffffff
+        apk_data[d_off : d_off + d_sz] = dex
+        struct.pack_into("<I", apk_data, hdr_off + 14, d_crc)
+        return d_crc
 
-    # WifiConfigController2.initWifiConfigController2 (+0x0882): guard null mPrivacySettingsSpinner
-    # when config_wifi_connected_mac_randomization_supported=false skips view binding at +0x0282.
-    target = bytes.fromhex("54c6632f6e20c7fd5600")
-    assert c4[0x2ad526 : 0x2ad526 + 10] == target, f"Unexpected Settings classes4.dex bytes: {c4[0x2ad526:0x2ad530].hex()}"
-    c4[0x2ad526 : 0x2ad526 + 10] = b"\x00" * 10
+    def patch_c1(c1):
+        # LottieAnimationView.$r8$lambda$W8WxbOjXoERSD25h806EnYh7ZSM @ 0x57b95c:
+        # Neutralize IllegalStateException("Unable to parse composition") on 0-byte Lottie JSONs (Face Unlock).
+        off = 0x57b95c
+        insns = struct.unpack_from("<I", c1, off + 12)[0]
+        assert insns == 20 and c1[off + 16 : off + 22] == bytes.fromhex("71103cf90200"), (
+            f"Unexpected Settings classes.dex Lottie bytes: {c1[off+16:off+22].hex()}"
+        )
+        c1[off + 16 : off + 18] = bytes.fromhex("0e00")
+        c1[off + 18 : off + 16 + insns * 2] = b"\x00" * (insns * 2 - 2)
 
-    sha1_4 = hashlib.sha1(c4[32:]).digest()
-    c4[12:32] = sha1_4
-    adler_4 = zlib.adler32(c4[12:]) & 0xffffffff
-    c4[8:12] = struct.pack("<I", adler_4)
-    c4_crc = zlib.crc32(c4) & 0xffffffff
+    def patch_c4(c4):
+        target = bytes.fromhex("54c6632f6e20c7fd5600")
+        assert c4[0x2ad526 : 0x2ad526 + 10] == target, f"Unexpected Settings classes4.dex bytes: {c4[0x2ad526:0x2ad530].hex()}"
+        c4[0x2ad526 : 0x2ad526 + 10] = b"\x00" * 10
+        # VisualPerceptionController / AonGestureController / AonScannerController -> getAvailabilityStatus() = 2 (UNSUPPORTED_ON_DEVICE)
+        for off, exp in [
+            (0x2040e4, "540054437110b11f00000a003800040012000f0012200f00"),
+            (0x1fffcc, "7100ab1f00000a003800040012000f0012200f00"),
+            (0x2000b4, "5400fb1e7110ac1f00000a003800040012000f0012200f00"),
+        ]:
+            eb = bytes.fromhex(exp)
+            assert c4[off : off + len(eb)] == eb, f"Unexpected classes4 AON bytes @ 0x{off:x}: {c4[off:off+len(eb)].hex()}"
+            c4[off : off + len(eb)] = bytes.fromhex("12200f00") + b"\x00" * (len(eb) - 4)
 
-    apk_data[c4_off : c4_off + c4_sz] = c4
-    struct.pack_into("<I", apk_data, hdr_off + 14, c4_crc)
+    def patch_c3(c3):
+        # ScreenFpsPreferenceController.isAvailable() @ 0x26dc00+16 -> return false (hides Adaptive refresh rate pro)
+        orig = bytes.fromhex("7100d31900000a000f00")
+        assert c3[0x26dc10 : 0x26dc10 + 10] == orig, f"Unexpected ScreenFps bytes: {c3[0x26dc10:0x26dc1a].hex()}"
+        c3[0x26dc10 : 0x26dc10 + 10] = bytes.fromhex("12000f00000000000000")
+        # Search Index: keep xiaomi_account visible; hide customize_high_refresh_title in DisplaySettingsTree.getStatus (@0x479d9c..0x479db0)
+        assert c3[0x479d9c : 0x479db2] == bytes.fromhex("38020b0054c21273711020ee02000a02390203000f03"), f"Unexpected DisplaySettingsTree bytes: {c3[0x479d9c:0x479db2].hex()}"
+        c3[0x479d9c : 0x479da0] = bytes.fromhex("00000000")
+        c3[0x479dac : 0x479db0] = bytes.fromhex("00000000")
+
+    def patch_c2(c2):
+        # GeneralAccessibilitySettings.updatePreference @ 0x2860da & 0x28612a -> always remove miui_aon_perception (Active visual perception)
+        assert c2[0x2860da : 0x2860de] == bytes.fromhex("38002f00"), f"Unexpected AON early-ret bytes: {c2[0x2860da:0x2860de].hex()}"
+        c2[0x2860da : 0x2860de] = bytes.fromhex("00000000")
+        assert c2[0x28612a : 0x28612e] == bytes.fromhex("38050700"), f"Unexpected AON bytes: {c2[0x28612a:0x28612e].hex()}"
+        c2[0x28612a : 0x28612e] = bytes.fromhex("00000000")
+        # MiuiUtils feature gates -> false across menus, subpages, and search (preserve Xiaomi Account!)
+        assert c2[0x237400 : 0x23740e] == bytes.fromhex("7100c60900000a00120138000300")
+        c2[0x237400 : 0x237404] = bytes.fromhex("12000f00")  # MiuiUtils.isSupportScreenFps -> false
+        assert c2[0x237514 : 0x23751e] == bytes.fromhex("71004c3200000a003900")
+        c2[0x237514 : 0x237518] = bytes.fromhex("12000f00")  # MiuiUtils.isSupportVisualPerception -> false
+        assert c2[0x236f74 : 0x236f7e] == bytes.fromhex("7100c10500000c001a01")
+        c2[0x236f74 : 0x236f78] = bytes.fromhex("12000f00")  # MiuiUtils.isSupportAonGesture -> false
+        assert c2[0x236fbc : 0x236fc6] == bytes.fromhex("7100c10500000c001a01")
+        c2[0x236fbc : 0x236fc0] = bytes.fromhex("12000f00")  # MiuiUtils.isSupportAonScanner -> false
+        # MiuiDisplaySettings.onCreate @ 0x203f68 -> call mScreenFpsPreference.setVisible(false) directly (works inside screen_category!)
+        fps_orig = bytes.fromhex("6e10731106000c006e10a10000000c006e10ac050000")
+        assert c2[0x203f68 : 0x203f68 + 22] == fps_orig, f"Unexpected MiuiDisplaySettings screen_fps bytes: {c2[0x203f68:0x203f68+22].hex()}"
+        c2[0x203f68 : 0x203f68 + 22] = bytes.fromhex("54620c0c3802060012016e207f121200000000000000")
+        # MiuiUtils.isSupportRefactorBrightnessPolicy(Context) @ 0x237348 -> false (use AOSP 0..255 brightness slider instead of stubbed 16383.0f binder)
+        bright_orig = bytes.fromhex("7100c10500000c031a009e811a01ba71")
+        assert c2[0x237348 + 16 : 0x237348 + 32] == bright_orig, (
+            f"Unexpected isSupportRefactorBrightnessPolicy bytes: {c2[0x237348+16:0x237348+32].hex()}"
+        )
+        struct.pack_into("<HI", c2, 0x237348 + 4, 0, 0)  # outs=0, debug_info_off=0
+        c2[0x237348 + 16 : 0x237348 + 16 + 54] = bytes.fromhex("12000f00") + b"\x00" * 50
+        log("  Patched Settings MiuiUtils.isSupportRefactorBrightnessPolicy=false (AOSP 0..255 brightness slider).")
+
+    new_crcs = {
+        "classes.dex": patch_stored_dex("classes.dex", patch_c1),
+        "classes2.dex": patch_stored_dex("classes2.dex", patch_c2),
+        "classes3.dex": patch_stored_dex("classes3.dex", patch_c3),
+        "classes4.dex": patch_stored_dex("classes4.dex", patch_c4),
+    }
 
     pos = 0
-    found4 = False
+    found = set()
     while True:
         pos = apk_data.find(b"PK\x01\x02", pos)
         if pos == -1:
             break
         fn_len = struct.unpack_from("<H", apk_data, pos + 28)[0]
         fn = apk_data[pos + 46 : pos + 46 + fn_len].decode("utf-8", errors="replace")
-        if fn == "classes4.dex":
-            struct.pack_into("<I", apk_data, pos + 16, c4_crc)
-            found4 = True
-            break
+        if fn in new_crcs:
+            struct.pack_into("<I", apk_data, pos + 16, new_crcs[fn])
+            found.add(fn)
+            if len(found) == len(new_crcs):
+                break
         pos += 4
-    assert found4, "CD entry for classes4.dex not found in Settings.apk!"
+    assert found == set(new_crcs.keys()), f"Missing CD entries in Settings.apk: {set(new_crcs.keys()) - found}"
 
     with open(apk, "wb") as f:
         f.write(apk_data)
@@ -532,8 +1120,53 @@ def patch_settings_apk():
     with zipfile.ZipFile(apk, "r") as z:
         bad = z.testzip()
         assert bad is None, f"Settings.apk testzip failed: {bad}"
-        verify_dex_bytes(z.read("classes4.dex"), "Settings:classes4.dex")
-    log("  Settings.apk patched cleanly (WLAN bottom-sheet Spinner NPE fixed, signature preserved).")
+        for dname in ("classes.dex", "classes2.dex", "classes3.dex", "classes4.dex"):
+            verify_dex_bytes(z.read(dname), f"Settings:{dname}")
+    log("  Settings.apk patched cleanly (Spinner NPE fixed; Adaptive refresh rate pro, Active visual perception & Xiaomi account removed; signature preserved).")
+
+    # Also patch MiuiHome.apk in-place so NavigationBarTypeActivity Gestures tap skips broken tutorial gate and switches immediately
+    home_apk = os.path.join(TARGET, "product/priv-app/MiuiHome/MiuiHome.apk")
+    home_oat = os.path.join(TARGET, "product/priv-app/MiuiHome/oat")
+    if os.path.exists(home_oat):
+        shutil.rmtree(home_oat, ignore_errors=True)
+    with open(home_apk, "rb") as f:
+        h_data = bytearray(f.read())
+    with zipfile.ZipFile(home_apk, "r") as z:
+        h_info = z.getinfo("classes2.dex")
+        assert h_info.compress_type == zipfile.ZIP_STORED, f"Expected STORED MiuiHome classes2.dex, got {h_info.compress_type}"
+        h_hdr_off, h_sz = h_info.header_offset, h_info.file_size
+    _, _, _, _, _, _, _, _, _, h_nlen, h_elen = struct.unpack_from("<IHHHHHIIIHH", h_data, h_hdr_off)
+    h_off = h_hdr_off + 30 + h_nlen + h_elen
+    h_dex = bytearray(h_data[h_off : h_off + h_sz])
+    assert h_dex[:4] == b"dex\n", f"Unexpected DEX magic in MiuiHome classes2.dex"
+    sig = h_dex[0x4b5452 : 0x4b5456]
+    assert sig in (bytes.fromhex("38000b00"), bytes.fromhex("280b0000")), f"Unexpected MiuiHome NavBar bytes: {sig.hex()}"
+    h_dex[0x4b5452 : 0x4b5456] = bytes.fromhex("280b0000")
+    h_dex[12:32] = hashlib.sha1(h_dex[32:]).digest()
+    h_dex[8:12] = struct.pack("<I", zlib.adler32(h_dex[12:]) & 0xffffffff)
+    h_crc = zlib.crc32(h_dex) & 0xffffffff
+    h_data[h_off : h_off + h_sz] = h_dex
+    struct.pack_into("<I", h_data, h_hdr_off + 14, h_crc)
+    pos = 0
+    cd_updated = False
+    while True:
+        pos = h_data.find(b"PK\x01\x02", pos)
+        if pos == -1:
+            break
+        fn_len = struct.unpack_from("<H", h_data, pos + 28)[0]
+        if h_data[pos + 46 : pos + 46 + fn_len] == b"classes2.dex":
+            struct.pack_into("<I", h_data, pos + 16, h_crc)
+            cd_updated = True
+            break
+        pos += 4
+    assert cd_updated, "Missing classes2.dex CD entry in MiuiHome.apk"
+    with open(home_apk, "wb") as f:
+        f.write(h_data)
+    os.chmod(home_apk, 0o644)
+    with zipfile.ZipFile(home_apk, "r") as z:
+        assert z.testzip() is None, "MiuiHome.apk testzip failed!"
+        verify_dex_bytes(z.read("classes2.dex"), "MiuiHome:classes2.dex")
+    log("  MiuiHome.apk patched cleanly (System navigation Gestures tap switches immediately).")
 
 
 def setup_light_theme_wallpapers():
@@ -572,34 +1205,97 @@ def setup_light_theme_wallpapers():
     log("  Xiaomi 17 Pro Max default wallpaper configured cleanly for Daisy (1080x2280).")
 
 def patch_devices_overlay():
-    log("[*] Patching DevicesOverlay.apk notch height to 89px for Mi A2 Lite...")
+    log("[*] Patching DevicesOverlay.apk notch height (89px) and Hyper Island cut_out_center_y (158px, ~1% lower)...")
     apk = os.path.join(TARGET, "product/overlay/DevicesOverlay.apk")
     with open(apk, "rb") as f:
         apk_data = bytearray(f.read())
 
-    assert apk_data[44 + 0xd38 : 44 + 0xd38 + 4] == bytes.fromhex("00470000") or apk_data[44 + 0xd38 : 44 + 0xd38 + 4] == bytes.fromhex("00590000"), f"DevicesOverlay mismatch: {apk_data[44+0xd38:44+0xd38+4].hex()}"
-    apk_data[44 + 0xd38 : 44 + 0xd38 + 4] = bytes.fromhex("00590000") # 89px
+    with zipfile.ZipFile(apk, "r") as zin:
+        zi = zin.getinfo("resources.arsc")
+        assert zi.compress_type == zipfile.ZIP_STORED, "DevicesOverlay.apk resources.arsc not STORED!"
+        lh = zi.header_offset
+        arsc_sz = zi.file_size
+    fn_l, ex_l = struct.unpack_from("<HH", apk_data, lh + 26)
+    data_off = lh + 30 + fn_l + ex_l
+    arsc = bytearray(apk_data[data_off : data_off + arsc_sz])
 
-    arsc = apk_data[44 : 44 + 4504]
+    # cut_out_center_y @ arsc+0xc90: shift to 158px (~1% of 2280px lower) so compact Hyper Island clears the 89px notch cleanly
+    assert arsc[0xc90 : 0xc94] in (bytes.fromhex("000a0000"), bytes.fromhex("00870000"), bytes.fromhex("009e0000")), (
+        f"DevicesOverlay cut_out_center_y mismatch: {arsc[0xc90:0xc94].hex()}"
+    )
+    arsc[0xc90 : 0xc94] = bytes.fromhex("009e0000")  # 158px (~23px / ~1% lower than 135px)
+    # notch_height @ arsc+0xd38: 89px
+    assert arsc[0xd38 : 0xd3c] in (bytes.fromhex("00470000"), bytes.fromhex("00590000")), (
+        f"DevicesOverlay notch_height mismatch: {arsc[0xd38:0xd3c].hex()}"
+    )
+    arsc[0xd38 : 0xd3c] = bytes.fromhex("00590000")  # 89px
+
+    # Fix status bar clock & battery corner clipping while keeping Hyper Island notch/center intact:
+    # round_cornor_padding (0xc50, 0xd58, 0xec8) -> 8dp, rounded_corner_content_padding (0xc60, 0xd68, 0xed8) -> 15dp,
+    # statusbar_padding_end (0xc80, 0xd88) -> 16dp, statusbar_padding_start (0xd98) -> 16dp.
+    for off, val_hex in [
+        (0xc50, "01080000"), (0xd58, "01080000"), (0xec8, "01080000"),
+        (0xc60, "010f0000"), (0xd68, "010f0000"), (0xed8, "010f0000"),
+        (0xc80, "01100000"), (0xd88, "01100000"), (0xd98, "01100000"),
+    ]:
+        arsc[off : off + 4] = bytes.fromhex(val_hex)
+    log("  Updated statusbar_padding_start/end (16dp) & rounded_corner_content_padding (15dp) in DevicesOverlay.apk.")
+
     new_crc = zlib.crc32(arsc) & 0xffffffff
-    struct.pack_into("<I", apk_data, 14, new_crc)
-    struct.pack_into("<I", apk_data, 55752, new_crc)
+    apk_data[data_off : data_off + arsc_sz] = arsc
+    struct.pack_into("<I", apk_data, lh + 14, new_crc)
+    pos = 0
+    while True:
+        pos = apk_data.find(b"PK\x01\x02", pos)
+        if pos == -1:
+            break
+        nlen = struct.unpack_from("<H", apk_data, pos + 28)[0]
+        if apk_data[pos + 46 : pos + 46 + nlen] == b"resources.arsc":
+            struct.pack_into("<I", apk_data, pos + 16, new_crc)
+            break
+        pos += 4
 
     with open(apk, "wb") as f:
         f.write(apk_data)
+    sign_apk_v2(apk)
 
     with zipfile.ZipFile(apk, "r") as z:
         assert z.testzip() is None, "DevicesOverlay.apk testzip failed!"
-    log("  DevicesOverlay.apk patched and verified cleanly (notch_height=89px).")
+    os.chmod(apk, 0o644)
+    log("  DevicesOverlay.apk patched, v2-signed, and verified (notch=89px, cut_out_center_y=135px).")
 
 def remove_hyperai_services():
-    log("[*] Permanently removing Xiaomi HyperAI & AI seal services...")
+    log("[*] Permanently removing Xiaomi HyperAI, AON/Active Visual Perception, and bloatware...")
     paths_to_remove = [
         os.path.join(TARGET, "system/bin/aisealhostservice"),
         os.path.join(TARGET, "system/etc/init/aisealhostservice.rc"),
         os.path.join(TARGET, "system/app/AppSearchAiSealConfig"),
         os.path.join(TARGET, "product/overlay/VoiceAssistAndroidOverlay"),
         os.path.join(TARGET, "system_ext/app/ImsDataChannelService"),
+        # Bloatware & HyperAI / AON remnants
+        os.path.join(TARGET, "product/priv-app/GCamGO"),
+        os.path.join(TARGET, "product/app/LyraSdkApp"),
+        os.path.join(TARGET, "product/app/DeviceInfoQR"),
+        os.path.join(TARGET, "product/app/AiasstVision"),
+        os.path.join(TARGET, "product/app/MIUIAiasstService"),
+        os.path.join(TARGET, "product/app/MiAONServiceW"),
+        os.path.join(TARGET, "product/app/XiaoaiRecommendation"),
+        os.path.join(TARGET, "product/app/MiGameService_GameAI"),
+        os.path.join(TARGET, "product/app/VoiceTrigger"),
+        os.path.join(TARGET, "product/priv-app/AIService"),
+        os.path.join(TARGET, "product/priv-app/MIUIAICR"),
+        os.path.join(TARGET, "product/priv-app/VoiceAssistAndroidT"),
+        os.path.join(TARGET, "product/app/GooglePrintRecommendationService"),
+        os.path.join(TARGET, "product/etc/permissions/signature-permissions-voiceassist.xml"),
+        os.path.join(TARGET, "system/app/BasicDreams"),
+        os.path.join(TARGET, "system/app/PrintRecommendationService"),
+        os.path.join(TARGET, "system/app/WallpaperBackup"),
+        os.path.join(TARGET, "system/priv-app/PartnerBookmarksProvider"),
+        os.path.join(TARGET, "system_ext/app/MiuiPrintSpooler"),
+        os.path.join(TARGET, "product/priv-app/MetokNLP"),
+        os.path.join(TARGET, "product/overlay/GmsCnSettingsOverlay.apk"),
+        os.path.join(TARGET, "product/overlay/GmsCnSystemUIOverlay.apk"),
+        os.path.join(TARGET, "product/overlay/GmsCnTelecommOverlay.apk"),
     ]
     for p in paths_to_remove:
         if os.path.isdir(p):
@@ -608,6 +1304,492 @@ def remove_hyperai_services():
         elif os.path.isfile(p):
             os.remove(p)
             log(f"  Removed file: {os.path.relpath(p, TARGET)}")
+
+
+def generate_libmievent_stub(output_path):
+    """Generate a minimal AArch64 ET_DYN shared library stub for libmievent.so (MiSight)."""
+    def elf_hash(name):
+        h = 0
+        for b in name.encode("ascii"):
+            h = (h << 4) + b
+            g = h & 0xF0000000
+            if g:
+                h ^= g >> 24
+            h &= ~g
+        return h & 0xFFFFFFFF
+
+    soname = b"libmievent.so\x00"
+    sym1_name = b"JNI_OnLoad\x00"
+    sym2_name = b"Java_com_miui_misight_mievent_MiSight_nativeSendEvent\x00"
+    dynstr = b"\x00" + soname + sym1_name + sym2_name
+    assert len(dynstr) <= 0x80
+
+    off_soname = 1
+    off_sym1 = 1 + len(soname)
+    off_sym2 = off_sym1 + len(sym1_name)
+
+    # .text at 0x400:
+    # JNI_OnLoad (0x400, 12B): mov w0, #6; movk w0, #1, lsl #16 (0x10006); ret
+    # nativeSendEvent (0x40c, 8B): mov w0, #0; ret
+    code = bytes.fromhex("c00080522000a072c0035fd600008052c0035fd6")
+
+    dynsym = bytearray(3 * 24)
+    struct.pack_into("<IBBHQQ", dynsym, 24, off_sym1, 0x12, 0, 1, 0x400, 12)
+    struct.pack_into("<IBBHQQ", dynsym, 48, off_sym2, 0x12, 0, 1, 0x40C, 8)
+
+    nbucket, nchain = 3, 3
+    buckets = [0] * nbucket
+    chains = [0] * nchain
+    for idx, s in [(1, "JNI_OnLoad"), (2, "Java_com_miui_misight_mievent_MiSight_nativeSendEvent")]:
+        bkt = elf_hash(s) % nbucket
+        if buckets[bkt] == 0:
+            buckets[bkt] = idx
+        else:
+            cur = buckets[bkt]
+            while chains[cur] != 0:
+                cur = chains[cur]
+            chains[cur] = idx
+    hash_tbl = struct.pack("<2I3I3I", nbucket, nchain, *buckets, *chains)
+
+    # .dynamic at 0x1000
+    dynamic = struct.pack(
+        "<14Q",
+        14, off_soname,   # DT_SONAME
+        4, 0x200,         # DT_HASH
+        5, 0x280,         # DT_STRTAB
+        6, 0x180,         # DT_SYMTAB
+        10, len(dynstr),  # DT_STRSZ
+        11, 24,           # DT_SYMENT
+        0, 0,             # DT_NULL
+    )
+
+    shstrtab = b"\x00.text\x00.dynsym\x00.dynstr\x00.hash\x00.dynamic\x00.shstrtab\x00"
+    img = bytearray(0x1400)
+    # Elf64_Ehdr
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        3,        # ET_DYN
+        183,      # EM_AARCH64
+        1,        # EV_CURRENT
+        0,        # e_entry
+        64,       # e_phoff
+        0x1200,   # e_shoff
+        0,        # e_flags
+        64, 56, 3, 64, 7, 6,
+    )
+    img[0:64] = ehdr
+    # Program headers: PT_LOAD RX (0x0..0x500), PT_LOAD RW (0x1000..0x1300), PT_DYNAMIC (0x1000)
+    struct.pack_into("<IIQQQQQQ", img, 64, 1, 5, 0, 0, 0, 0x500, 0x500, 0x1000)
+    struct.pack_into("<IIQQQQQQ", img, 64 + 56, 1, 6, 0x1000, 0x1000, 0x1000, 0x300, 0x300, 0x1000)
+    struct.pack_into("<IIQQQQQQ", img, 64 + 112, 2, 6, 0x1000, 0x1000, 0x1000, len(dynamic), len(dynamic), 8)
+
+    img[0x180:0x180 + len(dynsym)] = dynsym
+    img[0x200:0x200 + len(hash_tbl)] = hash_tbl
+    img[0x280:0x280 + len(dynstr)] = dynstr
+    img[0x400:0x400 + len(code)] = code
+    img[0x1000:0x1000 + len(dynamic)] = dynamic
+    img[0x1100:0x1100 + len(shstrtab)] = shstrtab
+
+    # Section headers at 0x1200
+    sh = [
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        (shstrtab.index(b".text"), 1, 6, 0x400, 0x400, len(code), 0, 0, 4, 0),
+        (shstrtab.index(b".dynsym"), 11, 2, 0x180, 0x180, len(dynsym), 3, 1, 8, 24),
+        (shstrtab.index(b".dynstr"), 3, 2, 0x280, 0x280, len(dynstr), 0, 0, 1, 0),
+        (shstrtab.index(b".hash"), 5, 2, 0x200, 0x200, len(hash_tbl), 2, 0, 4, 4),
+        (shstrtab.index(b".dynamic"), 6, 3, 0x1000, 0x1000, len(dynamic), 3, 0, 8, 16),
+        (shstrtab.index(b".shstrtab"), 3, 0, 0, 0x1100, len(shstrtab), 0, 0, 1, 0),
+    ]
+    for i, entry in enumerate(sh):
+        struct.pack_into("<IIQQQQIIQQ", img, 0x1200 + i * 64, *entry)
+
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    with open(output_path, "wb") as f:
+        f.write(img)
+    os.chmod(output_path, 0o644)
+    log(f"  Generated AArch64 ELF stub {os.path.relpath(output_path, TARGET)} ({len(img)} bytes).")
+
+
+def patch_v28_apps_and_splash():
+    """Install Pandora H4 ThemeManager/Clock, patched DEW MiuiCamera + arm64 libs + libmievent stub, WebView-fixed GmsConfigOverlayCommon, English PackageInstaller, and stock splash."""
+    log("[*] Installing HyperOS 4 ThemeManager, patched MiuiCamera, MIUIDeskClock, English PackageInstaller, fixed GMS overlays, and Xiaomi splash...")
+
+    def install_apk_dir(src_apk, dst_dir_rel, apk_name):
+        assert os.path.exists(src_apk), f"Missing source APK: {src_apk}"
+        dst_dir = os.path.join(TARGET, dst_dir_rel)
+        oat_dir = os.path.join(dst_dir, "oat")
+        if os.path.exists(oat_dir):
+            shutil.rmtree(oat_dir, ignore_errors=True)
+        os.makedirs(dst_dir, exist_ok=True)
+        dst_apk = os.path.join(dst_dir, apk_name)
+        shutil.copyfile(src_apk, dst_apk)
+        os.chmod(dst_apk, 0o644)
+
+        with zipfile.ZipFile(dst_apk, "r") as zf:
+            assert zf.testzip() is None, f"{apk_name} failed testzip!"
+            for item in zf.infolist():
+                if item.filename.endswith(".so") and item.compress_type != zipfile.ZIP_STORED:
+                    raise RuntimeError(f"{apk_name}: compressed .so found: {item.filename}")
+                if item.filename.endswith(".dex"):
+                    verify_dex_bytes(zf.read(item.filename), f"{apk_name}:{item.filename}")
+        log(f"  Installed & verified {dst_dir_rel}/{apk_name} ({os.path.getsize(dst_apk):,} bytes).")
+
+    # 1. HyperOS 4 MIUIThemeManager (fixes H3->H4 lockscreen customization & 'just a sec' previews)
+    install_apk_dir(
+        os.path.join(WORKSPACE, "pandora_ref/MIUIThemeManager/MIUIThemeManager.apk"),
+        "product/app/MIUIThemeManager",
+        "MIUIThemeManager.apk",
+    )
+
+    # 2. Native HyperOS Camera (DEW build patched for fallback roleId -> cameraId + arm64 native libs + libmievent stub)
+    cam_src = os.path.join(WORKSPACE, "dew_ref/MiuiCamera/MiuiCamera.apk")
+    cam_dir = os.path.join(TARGET, "product/priv-app/MiuiCamera")
+    cam_dst = os.path.join(cam_dir, "MiuiCamera.apk")
+    assert os.path.exists(cam_src), f"Missing source APK: {cam_src}"
+    for stale_dir in ["oat", "lib"]:
+        sp = os.path.join(cam_dir, stale_dir)
+        if os.path.exists(sp):
+            shutil.rmtree(sp, ignore_errors=True)
+    os.makedirs(cam_dir, exist_ok=True)
+
+    cam_tmp = cam_dst + ".tmp_patch"
+    extracted_libs = 0
+    with zipfile.ZipFile(cam_src, "r") as zin, zipfile.ZipFile(cam_tmp, "w") as zout:
+        for item in zin.infolist():
+            fn = item.filename
+            data = zin.read(fn)
+            if fn.startswith("lib/arm64-v8a/") and fn.endswith(".so"):
+                extracted_libs += 1
+            if fn == "classes.dex":
+                dex = bytearray(data)
+                # Camera2CompatAdapterRole.init (Lz6/e;->a) at 0x26f7e8..0x26f7ee:
+                # Replace `if-nez v6, +4; move v6, v9` (v9 = -1) with `move v6, v5` (cameraId)
+                # so daisy HAL3 camera IDs (0/1/2) map cleanly without Xiaomi vendor tag A0.
+                sig = dex[0x26f7e8:0x26f7ee]
+                assert sig in (bytes.fromhex("390604000196"), bytes.fromhex("390604000156")), (
+                    f"Unexpected bytes in MiuiCamera classes.dex at 0x26f7e8: {sig.hex()}"
+                )
+                dex[0x26f7ec:0x26f7ee] = bytes.fromhex("0156")
+                # Bypass false "on APK version error, finish activity after 3 seconds" gate at 0x1e4560
+                b_ver = dex[0x1e4560:0x1e4564]
+                assert b_ver in (bytes.fromhex("39050900"), bytes.fromhex("00000000")), (
+                    f"Unexpected bytes in MiuiCamera classes.dex at 0x1e4560: {b_ver.hex()}"
+                )
+                dex[0x1e4560:0x1e4564] = bytes.fromhex("00000000")
+                # Also bypass LNf/c;->I() early return-void in Camera.zr (setupCamera) @ 0x1e89d0
+                # so setupCamera reaches Single.zip(Camera2Open, AsyncUILoadOnSubscribe) -> CaptureModule.onCreate + preview.
+                b_setup = dex[0x1e89cc:0x1e89d2]
+                assert b_setup in (bytes.fromhex("380003000e00"), bytes.fromhex("380003000000")), (
+                    f"Unexpected bytes in MiuiCamera classes.dex at 0x1e89cc: {b_setup.hex()}"
+                )
+                dex[0x1e89d0:0x1e89d2] = bytes.fromhex("0000")
+                # Break AsyncUILoadOnSubscribe.onBasicUILoaded() deadlock @ 0x2518f6 (`if-eqz v0, +0x0d` -> nop)
+                # so Single.zip completes and invokes CaptureModule.onCreate(163, 0) + preview start.
+                # Also redirect disposed-emitter branch @ 0x2518c0 (`goto +0x29` -> `goto +0x28` return-void at 0x251910)
+                # to avoid spurious `submit fail.` log when basic UI finishes loading after emitter completion.
+                b_ui_disp = dex[0x2518c0:0x2518c2]
+                assert b_ui_disp in (bytes.fromhex("2829"), bytes.fromhex("2828")), (
+                    f"Unexpected bytes in MiuiCamera classes.dex at 0x2518c0: {b_ui_disp.hex()}"
+                )
+                dex[0x2518c0:0x2518c2] = bytes.fromhex("2828")
+                b_ui = dex[0x2518f6:0x2518fa]
+                assert b_ui in (bytes.fromhex("38000d00"), bytes.fromhex("00000000")), (
+                    f"Unexpected bytes in MiuiCamera classes.dex at 0x2518f6: {b_ui.hex()}"
+                )
+                dex[0x2518f6:0x2518fa] = bytes.fromhex("00000000")
+                # Force SessionConfiguration.<init>(sessionType=0 [SESSION_REGULAR], ...) @ 0x2f2ffe
+                # so Daisy's legacy QCamera HAL3 does not receive Xiaomi custom opmode 32769 (0x8001)
+                # which causes QCamera to inject an invalid 0x0 stream type 4 in isp_util_map_streams.
+                b_sess = dex[0x2f2ffe:0x2f3008]
+                assert b_sess in (bytes.fromhex("1a0000a17120cc9f0600"), bytes.fromhex("12020000000000000000")), (
+                    f"Unexpected bytes in MiuiCamera classes.dex at 0x2f2ffe: {b_sess.hex()}"
+                )
+                dex[0x2f2ffe:0x2f3008] = bytes.fromhex("12020000000000000000")
+                # Neutralize x;->k0 (isVideoH265 @ 0x203c9c, insns=32) -> return false so 1080p 30fps uses H.264 video/avc everywhere
+                b_h265 = dex[0x203c9c + 16 : 0x203c9c + 16 + 16]
+                assert b_h265[:4] in (bytes.fromhex("1300a400"), bytes.fromhex("12000f00")), (
+                    f"Unexpected bytes in MiuiCamera classes.dex x;->k0 at 0x203c9c: {b_h265.hex()}"
+                )
+                dex[0x203c9c + 16 : 0x203c9c + 16 + 64] = bytes.fromhex("12000f00") + b"\x00\x00" * 30
+                dex[12:32] = hashlib.sha1(dex[32:]).digest()
+                struct.pack_into("<I", dex, 8, zlib.adler32(dex[12:]) & 0xFFFFFFFF)
+                data = bytes(dex)
+                verify_dex_bytes(data, "MiuiCamera.apk:classes.dex")
+                log("  Patched MiuiCamera classes.dex (roleId = cameraId, APK version gate, AsyncUILoadOnSubscribe & isVideoH265=false fixed).")
+            elif fn == "classes6.dex":
+                dex6 = bytearray(data)
+                # Force H.264 (video/avc) instead of H.265 (video/hevc) in Lfr/c$a;->l0 & m so 1080p 30fps video works reliably
+                off_l0 = 0xbea90 + 16 + 0x3c8
+                assert dex6[off_l0 : off_l0 + 4] in (bytes.fromhex("33ea5701"), bytes.fromhex("29005701")), (
+                    f"Unexpected MiuiCamera classes6.dex l0 bytes: {dex6[off_l0:off_l0+4].hex()}"
+                )
+                dex6[off_l0 : off_l0 + 4] = bytes.fromhex("29005701")
+                off_m = 0xbf97c + 16 + 0x16c
+                assert dex6[off_m : off_m + 4] in (bytes.fromhex("33ce7c00"), bytes.fromhex("29007c00")), (
+                    f"Unexpected MiuiCamera classes6.dex m bytes: {dex6[off_m:off_m+4].hex()}"
+                )
+                dex6[off_m : off_m + 4] = bytes.fromhex("29007c00")
+                # Force Lar/y;->g(I) and LWq/a;->c() to return "video/avc" (0x5df9) instead of "video/hevc" (0x5dfb)
+                assert dex6[0xc951a : 0xc951e] in (bytes.fromhex("1a00fb5d"), bytes.fromhex("1a00f95d")), (
+                    f"Unexpected Lar/y;->g bytes: {dex6[0xc951a:0xc951e].hex()}"
+                )
+                dex6[0xc951a : 0xc951e] = bytes.fromhex("1a00f95d")
+                assert dex6[0xbc08a : 0xbc08e] in (bytes.fromhex("1a01fb5d"), bytes.fromhex("1a01f95d")), (
+                    f"Unexpected LWq/a;->c bytes: {dex6[0xbc08a:0xbc08e].hex()}"
+                )
+                dex6[0xbc08a : 0xbc08e] = bytes.fromhex("1a01f95d")
+                dex6[12:32] = hashlib.sha1(dex6[32:]).digest()
+                struct.pack_into("<I", dex6, 8, zlib.adler32(dex6[12:]) & 0xFFFFFFFF)
+                data = bytes(dex6)
+                verify_dex_bytes(data, "MiuiCamera.apk:classes6.dex")
+                log("  Patched MiuiCamera classes6.dex (forced H.264 video/avc for 1080p 30fps recording).")
+            zi = zipfile.ZipInfo(fn, item.date_time)
+            zi.compress_type = zipfile.ZIP_STORED if fn.endswith((".so", ".dex")) or fn == "resources.arsc" else item.compress_type
+            zout.writestr(zi, data)
+    os.replace(cam_tmp, cam_dst)
+    sign_apk_v2(cam_dst)
+    os.chmod(cam_dst, 0o644)
+    with zipfile.ZipFile(cam_dst, "r") as zf:
+        assert zf.testzip() is None, "MiuiCamera.apk failed testzip!"
+        for item in zf.infolist():
+            if item.filename.endswith(".so") and item.compress_type != zipfile.ZIP_STORED:
+                raise RuntimeError(f"MiuiCamera.apk: compressed .so found: {item.filename}")
+            if item.filename.endswith(".dex"):
+                verify_dex_bytes(zf.read(item.filename), f"MiuiCamera.apk:{item.filename}")
+    assert extracted_libs > 0, "Missing MiuiCamera arm64 native libraries!"
+    log(f"  Installed & v2-signed product/priv-app/MiuiCamera/MiuiCamera.apk ({extracted_libs} 4KB-aligned STORED arm64 libs inside APK).")
+
+    # Grant SCHEDULE_EXACT_ALARM to com.android.camera in privapp-permissions-product.xml
+    prod_priv_xml = os.path.join(TARGET, "product/etc/permissions/privapp-permissions-product.xml")
+    if os.path.exists(prod_priv_xml):
+        with open(prod_priv_xml, "r", encoding="utf-8") as f:
+            priv_txt = f.read()
+        cam_block_pat = r'(<privapp-permissions package="com\.android\.camera">.*?)(</privapp-permissions>)'
+        m_cam = re.search(cam_block_pat, priv_txt, flags=re.DOTALL)
+        assert m_cam, "Missing com.android.camera block in privapp-permissions-product.xml!"
+        if "android.permission.SCHEDULE_EXACT_ALARM" not in m_cam.group(1):
+            priv_txt = re.sub(
+                cam_block_pat,
+                r'\1   <permission name="android.permission.SCHEDULE_EXACT_ALARM" />\n   \2',
+                priv_txt,
+                count=1,
+                flags=re.DOTALL,
+            )
+            with open(prod_priv_xml, "w", encoding="utf-8") as f:
+                f.write(priv_txt)
+            log("  Added android.permission.SCHEDULE_EXACT_ALARM for com.android.camera.")
+
+    # Generate 64-bit libmievent.so stub in /system/lib64 for MiSight telemetry inside MiuiCamera
+    generate_libmievent_stub(os.path.join(TARGET, "system/lib64/libmievent.so"))
+
+    # 3. Native HyperOS 4 Clock (MIUIDeskClock)
+    install_apk_dir(
+        os.path.join(WORKSPACE, "pandora_ref/MIUIDeskClock/MIUIDeskClock.apk"),
+        "product/app/MIUIDeskClock",
+        "MIUIDeskClock.apk",
+    )
+
+    # 4. English HyperOS Package Installer + GooglePackageInstaller (replace Chinese MIUIPackageInstaller)
+    for old_pi in ["product/priv-app/MIUIPackageInstaller", "system/priv-app/PackageInstaller"]:
+        p = os.path.join(TARGET, old_pi)
+        if os.path.exists(p):
+            shutil.rmtree(p, ignore_errors=True)
+            log(f"  Removed legacy installer: {old_pi}")
+
+    install_apk_dir(
+        os.path.join(WORKSPACE, "dew_ref/GlobalPackageInstaller/GlobalPackageInstaller.apk"),
+        "product/app/GlobalPackageInstaller",
+        "GlobalPackageInstaller.apk",
+    )
+
+    gpi_dir = os.path.join(TARGET, "system/priv-app/GooglePackageInstaller")
+    os.makedirs(gpi_dir, exist_ok=True)
+    gpi_apk = os.path.join(gpi_dir, "GooglePackageInstaller.apk")
+    with open(gpi_apk + ".tmp", "wb") as out:
+        subprocess.check_call(
+            ["dump.erofs", "--cat", "--path=/system/priv-app/GooglePackageInstaller/GooglePackageInstaller.apk",
+             os.path.join(WORKSPACE, "dew_extracted/system.img")],
+            stdout=out,
+            stderr=subprocess.DEVNULL,
+        )
+    os.replace(gpi_apk + ".tmp", gpi_apk)
+    os.chmod(gpi_apk, 0o644)
+    with zipfile.ZipFile(gpi_apk, "r") as zf:
+        assert zf.testzip() is None, "GooglePackageInstaller.apk failed testzip!"
+    log(f"  Installed English GooglePackageInstaller.apk ({os.path.getsize(gpi_apk):,} bytes).")
+
+    # Install GooglePackageInstaller privapp permissions & GlobalPackageInstaller/MiuiCamera perms
+    sys_perm_src = os.path.join(WORKSPACE, "dew_ref/sys_perms/privapp-permissions-gms-international-system.xml")
+    if os.path.exists(sys_perm_src):
+        dst_sys_perm = os.path.join(TARGET, "system/etc/permissions/privapp-permissions-gms-international-system.xml")
+        shutil.copyfile(sys_perm_src, dst_sys_perm)
+        os.chmod(dst_sys_perm, 0o644)
+        log("  Installed privapp-permissions-gms-international-system.xml.")
+
+    # 5. Native International GMS/WebView Overlays & GooglePartnerSetup (fixes Gmail/Play Store profile crash)
+    cn_gms_ov = os.path.join(TARGET, "product/overlay/GmsCnConfigOverlay.apk")
+    if os.path.exists(cn_gms_ov):
+        os.remove(cn_gms_ov)
+        log("  Removed restrictive GmsCnConfigOverlay.apk (Single-WebView CN restriction).")
+
+    for ov_name in [
+        "GmsConfigOverlayCommon.apk",
+        "GmsSettingsOverlay.apk",
+        "GmsSystemUIOverlay.apk",
+        "GmsConfigOverlayGSA.apk",
+    ]:
+        src_ov = os.path.join(WORKSPACE, "dew_ref/overlay", ov_name)
+        if os.path.exists(src_ov):
+            dst_ov = os.path.join(TARGET, "product/overlay", ov_name)
+            shutil.copyfile(src_ov, dst_ov)
+            if ov_name == "GmsConfigOverlayCommon.apk":
+                # Replace DEW's com.google.android.webview preference with framework-res.apk's
+                # com.android.webview config so WebViewUpdateService selects AOSP WebView 150 on boot.
+                fw_apk = os.path.join(TARGET, "system/framework/framework-res.apk")
+                with zipfile.ZipFile(fw_apk, "r") as fwz:
+                    fw_webview_xml = fwz.read("res/xml/config_webview_packages.xml")
+                ov_tmp = dst_ov + ".tmp_wv"
+                with zipfile.ZipFile(dst_ov, "r") as ovin, zipfile.ZipFile(ov_tmp, "w") as ovout:
+                    replaced_wv = False
+                    for item in ovin.infolist():
+                        zi = zipfile.ZipInfo(item.filename, item.date_time)
+                        zi.compress_type = item.compress_type
+                        if item.filename == "res/xml/config_webview_packages.xml":
+                            ovout.writestr(zi, fw_webview_xml)
+                            replaced_wv = True
+                        else:
+                            ovout.writestr(zi, ovin.read(item.filename))
+                    assert replaced_wv, "Missing res/xml/config_webview_packages.xml in GmsConfigOverlayCommon.apk!"
+                os.replace(ov_tmp, dst_ov)
+                sign_apk_v2(dst_ov)
+                with zipfile.ZipFile(dst_ov, "r") as chk:
+                    assert chk.testzip() is None, "GmsConfigOverlayCommon.apk failed testzip!"
+                log("  Patched & v2-signed GmsConfigOverlayCommon.apk with com.android.webview config.")
+            os.chmod(dst_ov, 0o644)
+            log(f"  Installed GMS overlay: {ov_name}")
+
+    install_apk_dir(
+        os.path.join(WORKSPACE, "dew_ref/GooglePartnerSetup/GooglePartnerSetup.apk"),
+        "product/priv-app/GooglePartnerSetup",
+        "GooglePartnerSetup.apk",
+    )
+
+    intl_prod_perm = os.path.join(WORKSPACE, "dew_ref/permissions/privapp-permissions-gms-international-product.xml")
+    if os.path.exists(intl_prod_perm):
+        dst_prod_perm = os.path.join(TARGET, "product/etc/permissions/privapp-permissions-gms-international-product.xml")
+        shutil.copyfile(intl_prod_perm, dst_prod_perm)
+        os.chmod(dst_prod_perm, 0o644)
+        log("  Installed privapp-permissions-gms-international-product.xml.")
+
+    # 6. Whitelist ThemeManager, Camera, Clock, GlobalPackageInstaller, and MIUIBiometric (com.miui.face) for hidden-api access
+    wl_path = os.path.join(TARGET, "system_ext/etc/sysconfig/miui_whitelist.xml")
+    if os.path.exists(wl_path):
+        with open(wl_path, "r", encoding="utf-8") as f:
+            wl_txt = f.read()
+        for pkg in ["com.android.thememanager", "com.android.camera", "com.android.deskclock", "com.miui.global.packageinstaller", "com.google.android.packageinstaller", "com.miui.face"]:
+            if pkg not in wl_txt:
+                wl_txt = wl_txt.replace("</config>", f'  <hidden-api-whitelisted-app package="{pkg}" />\n</config>')
+        with open(wl_path, "w", encoding="utf-8") as f:
+            f.write(wl_txt)
+        log("  Updated miui_whitelist.xml with ThemeManager, MiuiCamera, DeskClock, PackageInstallers, and com.miui.face.")
+
+    plat_wl = os.path.join(TARGET, "system/etc/sysconfig/hiddenapi-package-whitelist.xml")
+    if os.path.exists(plat_wl):
+        with open(plat_wl, "r", encoding="utf-8") as f:
+            pwl = f.read()
+        if "com.miui.face" not in pwl:
+            pwl = pwl.replace("</config>", '  <hidden-api-whitelisted-app package="com.miui.face" />\n</config>')
+            with open(plat_wl, "w", encoding="utf-8") as f:
+                f.write(pwl)
+            log("  Added com.miui.face to system/etc/sysconfig/hiddenapi-package-whitelist.xml.")
+
+    # 6b. Restore authentic MIUIBiometric.apk (Face Unlock); extractNativeLibs=false with 4KB-aligned STORED libs inside APK (avoid 104MB duplicate)
+    bio_src = os.path.join(WORKSPACE, "system_extracted/system_ext/priv-app/MIUIBiometric/MIUIBiometric.apk")
+    assert os.path.exists(bio_src), f"Missing {bio_src}"
+    bio_dir = os.path.join(TARGET, "system_ext/priv-app/MIUIBiometric")
+    bio_dst = os.path.join(bio_dir, "MIUIBiometric.apk")
+    for sub in ("oat", "lib"):
+        sp = os.path.join(bio_dir, sub)
+        if os.path.exists(sp):
+            shutil.rmtree(sp, ignore_errors=True)
+    shutil.copyfile(bio_src, bio_dst)
+    os.chmod(bio_dst, 0o644)
+    with zipfile.ZipFile(bio_dst, "r") as zf:
+        assert zf.testzip() is None, "MIUIBiometric.apk failed testzip!"
+        bio_libs = sum(1 for i in zf.infolist() if i.filename.startswith("lib/arm64-v8a/") and i.filename.endswith(".so"))
+    assert bio_libs >= 10, f"Expected MIUIBiometric arm64 .so libs, got {bio_libs}"
+    log(f"  Restored MIUIBiometric.apk (com.miui.face, {bio_libs} 4KB-aligned STORED arm64 libs inside APK).")
+
+    # 6c. Remove third-party PhotosGo and stale .bak* backups; install native HyperOS 4 Gallery (MediaViewer), Xiaomi Account, Cloud & ServiceFramework
+    for stale_rel in [
+        "product/app/PhotosGo",
+        "system_ext/lib64/libsurfaceflinger.so.bak_v9",
+        "system_ext/framework/Miui-WindowManager-Shell.jar.bak",
+        "system/etc/bpf/netd_shared/netd.o.bak_v9",
+    ]:
+        sp = os.path.join(TARGET, stale_rel)
+        if os.path.isdir(sp):
+            shutil.rmtree(sp, ignore_errors=True)
+            log(f"  Removed directory: {stale_rel}")
+        elif os.path.isfile(sp):
+            os.remove(sp)
+            log(f"  Removed stale backup: {stale_rel}")
+
+    prod_img = os.path.join(WORKSPACE, "pandora_product/product.img")
+    assert os.path.exists(prod_img), f"Missing {prod_img}!"
+
+    def install_from_pandora_product(erofs_dir, dst_dir_rel):
+        dst_dir = os.path.join(TARGET, dst_dir_rel)
+        oat_dir = os.path.join(dst_dir, "oat")
+        if os.path.exists(oat_dir):
+            shutil.rmtree(oat_dir, ignore_errors=True)
+        os.makedirs(dst_dir, exist_ok=True)
+        ls_out = subprocess.check_output(["dump.erofs", "--ls", f"--path={erofs_dir}", prod_img]).decode()
+        apk_names = []
+        for line in ls_out.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 3 and parts[1] == "1" and parts[2].endswith(".apk"):
+                apk_names.append(parts[2])
+        assert apk_names, f"No APKs found in {erofs_dir}"
+        for apk_name in apk_names:
+            dst_apk = os.path.join(dst_dir, apk_name)
+            with open(dst_apk + ".tmp", "wb") as out:
+                subprocess.check_call(
+                    ["dump.erofs", "--cat", f"--path={erofs_dir}/{apk_name}", prod_img],
+                    stdout=out,
+                    stderr=subprocess.DEVNULL,
+                )
+            os.replace(dst_apk + ".tmp", dst_apk)
+            os.chmod(dst_apk, 0o644)
+            with zipfile.ZipFile(dst_apk, "r") as zf:
+                assert zf.testzip() is None, f"{apk_name} failed testzip!"
+        log(f"  Installed native {dst_dir_rel} ({len(apk_names)} APK(s)).")
+
+    install_from_pandora_product("/app/MediaViewer", "product/app/MediaViewer")
+    install_from_pandora_product("/app/MIUIXiaomiAccount", "product/app/MIUIXiaomiAccount")
+    install_from_pandora_product("/app/MIUICloudService", "product/app/MIUICloudService")
+    install_from_pandora_product("/app/MIUIMiCloudSync", "product/app/MIUIMiCloudSync")
+    install_from_pandora_product("/app/split-XiaomiServiceFrameworkCN", "product/app/split-XiaomiServiceFrameworkCN")
+
+    # 6d. Install Android 37 bpfloader (fixes Android 36 Rust libstd symbol crash on boot)
+    bpf_src = os.path.join(WORKSPACE, "pandora_extracted/system/system/bin/bpfloader")
+    bpf_dst = os.path.join(TARGET, "system/bin/bpfloader")
+    assert os.path.exists(bpf_src), f"Missing {bpf_src}"
+    shutil.copyfile(bpf_src, bpf_dst)
+    os.chmod(bpf_dst, 0o755)
+    log(f"  Installed Android 37 bpfloader ({os.path.getsize(bpf_dst):,} bytes).")
+
+    # 7. Official Xiaomi Mi A2 Lite (daisy) boot splash logo
+    official_splash = "/home/riajul/Downloads/daisy_global_images_V11.0.21.0.QDLMIXM_10.0/images/splash.img"
+    if os.path.exists(official_splash):
+        dst_splash = os.path.join(WORKSPACE, "splash.img")
+        shutil.copyfile(official_splash, dst_splash)
+        with open(dst_splash, "rb") as sf:
+            assert b"SPLASH!!" in sf.read(4096), "Official splash.img missing SPLASH!! header!"
+        log(f"  Restored official Xiaomi splash.img ({os.path.getsize(dst_splash):,} bytes).")
+    else:
+        log(f"  Warning: official splash.img not found at {official_splash}")
 
 def patch_connectivity_service():
     log("Extracting and patching ConnectivityService & LocalNetEventListener for Kernel 4.9 compatibility...")
@@ -729,6 +1911,122 @@ def patch_connectivity_service():
     if os.path.exists(raw_so):
         os.remove(raw_so)
 
+def _patch_binary_sites(data, patches, label):
+    """Apply exact byte patches to a mutable bytearray, accepting already-patched bytes."""
+    buf = bytearray(data)
+    for offset, expected, replacement in patches:
+        current = bytes(buf[offset:offset + len(expected)])
+        if current == replacement:
+            continue
+        assert current == expected, (
+            f"{label} mismatch at 0x{offset:x}: got {current.hex()}, expected {expected.hex()}"
+        )
+        buf[offset:offset + len(replacement)] = replacement
+    return bytes(buf)
+
+def patch_swcodec_libui():
+    """Patch libui.so from com.android.media.swcodec APEX for Gralloc 2.x/3.x compatibility."""
+    log("Extracting and patching swcodec APEX libui.so for Gralloc 2.x/3.x compatibility...")
+    apex_path = os.path.join(TARGET, "system/apex/com.android.media.swcodec.apex")
+    assert os.path.exists(apex_path), f"Missing {apex_path}!"
+
+    payload_tmp = "/tmp/swcodec_payload_v26.img"
+    with zipfile.ZipFile(apex_path, "r") as z:
+        with open(payload_tmp, "wb") as f:
+            f.write(z.read("apex_payload.img"))
+
+    targets = [
+        (
+            "lib64/libui.so",
+            os.path.join(TARGET, "system/lib64/libui.swcodec.so"),
+            [
+                (0x0321dc, b"\xac\x03\x00\x54", b"\x1f\x20\x03\xd5"),  # nop b.gt 35 in GraphicBufferMapper
+                (0x0330c0, b"\xac\x05\x00\x54", b"\x1f\x20\x03\xd5"),  # nop b.gt 35 in GraphicBuffer
+                (0x05b52c, b"\x6c\x00\x00\x54", b"\x1f\x20\x03\xd5"),  # nop b.gt 35 in preloadHal
+                (0x0639fc, b"\x20\x00\x80\x52", b"\x00\x00\x80\x52"),  # mov w0, #0 (require_gralloc4_or_newer)
+            ],
+            "64-bit swcodec libui.so",
+        ),
+        (
+            "lib/libui.so",
+            os.path.join(TARGET, "system/lib/libui.swcodec.so"),
+            [
+                (0x021258, b"\x1b\xdc", b"\x00\xbf"),  # nop bgt.n in GraphicBuffer
+                (0x03d3f8, b"\x03\xdc", b"\x00\xbf"),  # nop bgt.n in preloadHal
+                (0x0430e0, b"\x01\x20", b"\x00\x20"),  # movs r0, #0 (require_gralloc4_or_newer)
+            ],
+            "32-bit swcodec libui.so",
+        ),
+    ]
+
+    try:
+        for apex_rel, out_path, patches, label in targets:
+            raw_tmp = f"/tmp/raw_{os.path.basename(out_path)}"
+            subprocess.check_call(
+                ["debugfs", "-R", f"dump {apex_rel} {raw_tmp}", payload_tmp],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            with open(raw_tmp, "rb") as f:
+                patched = _patch_binary_sites(f.read(), patches, label)
+            if os.path.exists(raw_tmp):
+                os.remove(raw_tmp)
+            os.makedirs(os.path.dirname(out_path), exist_ok=True)
+            with open(out_path, "wb") as f:
+                f.write(patched)
+            os.chmod(out_path, 0o644)
+            log(f"  Installed patched {label} -> {os.path.relpath(out_path, TARGET)} ({len(patched):,} bytes)")
+
+        # Extract and patch swcodec media_codecs.xml so slow-cpu devices support up to 4K (3840x2160)
+        import xml.etree.ElementTree as ET
+        raw_xml = "/tmp/raw_swcodec_media_codecs.xml"
+        subprocess.check_call(
+            ["debugfs", "-R", f"dump etc/media_codecs.xml {raw_xml}", payload_tmp],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        with open(raw_xml, "rb") as f:
+            tree_root = ET.fromstring(f.read())
+        if os.path.exists(raw_xml):
+            os.remove(raw_xml)
+
+        fourk_overrides = {
+            "c2.android.avc.decoder": ("4096x4096", "1-34560", "1-2073600", "1-48000000"),
+            "c2.android.hevc.decoder": ("4096x4096", "1-196608", "1-2000000", "1-48000000"),
+            "c2.android.vp9.decoder": ("4096x4096", "1-34560", "1-2073600", "1-48000000"),
+            "c2.android.av1-dav1d.decoder": ("4096x4096", "1-34560", "1-2073600", "1-48000000"),
+            "c2.android.av1.decoder": ("4096x4096", "1-34560", "1-2073600", "1-48000000"),
+            "c2.android.avc.encoder": ("3840x2160", "1-34560", "1-979200", "1-42000000"),
+        }
+        for mc in tree_root.findall(".//MediaCodec"):
+            cname = mc.get("name")
+            if cname not in fourk_overrides:
+                continue
+            max_sz, blk_cnt, blk_ps, br_rng = fourk_overrides[cname]
+            limit_parents = [mc] + mc.findall("Variant")
+            for parent in limit_parents:
+                for lim in parent.findall("Limit"):
+                    lname = lim.get("name")
+                    if lname == "size":
+                        lim.set("max", max_sz)
+                    elif lname == "block-count":
+                        lim.set("range", blk_cnt)
+                    elif lname == "blocks-per-second":
+                        lim.set("range", blk_ps)
+                    elif lname == "bitrate":
+                        lim.set("range", br_rng)
+
+        out_xml = os.path.join(TARGET, "system/etc/media_codecs_swcodec.xml")
+        xml_bytes = b'<?xml version="1.0" encoding="utf-8" ?>\n' + ET.tostring(tree_root, encoding="utf-8") + b"\n"
+        ET.fromstring(xml_bytes)
+        with open(out_xml, "wb") as f:
+            f.write(xml_bytes)
+        os.chmod(out_xml, 0o644)
+        log(f"  Installed 4K-enabled media_codecs_swcodec.xml -> system/etc/media_codecs_swcodec.xml ({len(xml_bytes):,} bytes)")
+    finally:
+        if os.path.exists(payload_tmp):
+            os.remove(payload_tmp)
+
 def clean_pandora_displayconfigs():
     log("Cleaning Pandora flagship display configuration XMLs from product/etc/displayconfig...")
     dc_dir = os.path.join(TARGET, "product/etc/displayconfig")
@@ -746,8 +2044,28 @@ def clean_pandora_displayconfigs():
     log("  Pandora displayconfig pollution cleared.")
 
 def update_build_prop_performance():
-    log("Updating HyperOS 4.0.0.20 version properties across all build.prop files...")
+    log("Updating HyperOS 4 (v28) security patch, locale, SurfaceFlinger, Camera & SDM625 properties across all build.prop files...")
     props_to_ensure = {
+        'ro.build.version.security_patch': '2026-06-01',
+        'ro.system.build.security_patch': '2026-06-01',
+        'ro.product.build.security_patch': '2026-06-01',
+        'ro.build.fingerprint': 'Xiaomi/pandora/miproduct:17/CP2A.260605.016/OS4.0.8.0.XBLCNXM:user/release-keys',
+        'ro.system.build.fingerprint': 'Xiaomi/pandora/miproduct:17/CP2A.260605.016/OS4.0.8.0.XBLCNXM:user/release-keys',
+        'ro.system_ext.build.fingerprint': 'Xiaomi/pandora/miproduct:17/CP2A.260605.016/OS4.0.8.0.XBLCNXM:user/release-keys',
+        'ro.product.build.fingerprint': 'Xiaomi/pandora/miproduct:17/CP2A.260605.016/OS4.0.8.0.XBLCNXM:user/release-keys',
+        'ro.build.description': 'pandora-user 17 CP2A.260605.016 OS4.0.8.0.XBLCNXM release-keys',
+        'ro.build.type': 'user',
+        'ro.build.tags': 'release-keys',
+        'ro.product.locale': 'en-US',
+        'ro.product.locale.language': 'en',
+        'ro.product.locale.region': 'US',
+        'persist.sys.locale': 'en-US',
+        'ro.debuggable': '0',
+        'ro.secure': '1',
+        'ro.kernel.android.checkjni': '0',
+        'persist.vendor.cameraid.totalnum': '3',
+        'remote_provisioning.strongbox.rkp_only': 'false',
+        'vendor.zram.disable': '0',
         'ro.miui.ui.version.name': '4.0.0.20',
         'ro.miui.ui.version.code': '400',
         'ro.build.version.incremental': '4.0.0.20.XPBCNXM.D00',
@@ -770,7 +2088,13 @@ def update_build_prop_performance():
         'persist.sys.device.animation_hwui_corner_supported': 'false',
         'persist.sys.device.freeform_hwui_corner_supported': 'false',
         'ro.soc.model': 'Snapdragon 625',
-        'ro.sf.lcd_density': '400',
+        'ro.sf.lcd_density': '392',
+        'persist.vendor.camera.dual.camera': '1',
+        'persist.vendor.camera.aux.camera': '1',
+        'persist.camera.gyro.disable': '0',
+        'persist.sys.freeform': '1',
+        'persist.sys.freeform_window': '1',
+        'ro.config.freeform_window_management': '1',
         'persist.vendor.cne.feature': '0',
         'persist.sys.rescueparty': 'false',
         # Xiaomi HyperOS Dynamic Island & Focus Protocol Properties
@@ -792,7 +2116,7 @@ def update_build_prop_performance():
         'qemu.hw.mainkeys': '0',
         'ro.control_privapp_permissions': 'log',
         'ro.telephony.default_network': '9,9',
-        # Blur & Advanced Textures Permanently Disabled
+        # Lightweight UI (no GPU blur bottleneck on Adreno 506)
         'persist.sys.background_blur_supported': 'false',
         'persist.sys.bionic_material_supported': 'false',
         'persist.sys.support_advanced_texture': '0',
@@ -818,20 +2142,57 @@ def update_build_prop_performance():
         'ro.config.lock_wallpaper': '/system/etc/wallpaper_defaults/lock_wallpaper.jpg',
         'ro.miui.default_wallpaper': '/system/etc/wallpaper_defaults/home_wallpaper.jpg',
         'persist.sys.wallpaper_type': '1',
-        # Snapdragon 625 (MSM8953) Adreno 506 GPU / HWUI Smoothness
+        # Zero-Flicker Adreno 506 GPU / HWUI & SurfaceFlinger 60Hz Smoothness
         'ro.hwui.renderer': 'skiagl',
         'debug.hwui.renderer': 'skiagl',
         'debug.renderengine.backend': 'skiagl',
         'renderthread.skia.reduceopstasksplitting': 'true',
-        'debug.sf.enable_gl_backpressure': '1',
+        'debug.sf.enable_gl_backpressure': '0',
         'debug.sf.disable_backpressure': '0',
         'debug.sf.latch_unsignaled': '1',
-        'debug.sf.disable_client_composition_cache': '0',
-        'debug.sf.predict_hwc_composition_strategy': '1',
+        'debug.sf.auto_latch_unsignaled': '1',
+        'debug.sf.enable_hwc_vds': '0',
+        'debug.sf.enable_layer_caching': '0',
+        'debug.sf.disable_client_composition_cache': '1',
+        'debug.sf.predict_hwc_composition_strategy': '0',
+        'debug.sf.use_phase_offsets_as_durations': '1',
+        'debug.sf.late.sf.duration': '11500000',
+        'debug.sf.early.sf.duration': '13500000',
+        'debug.sf.earlyGl.sf.duration': '13500000',
+        'ro.kernel.android.checkjni': '0',
+        'dalvik.vm.checkjni': 'false',
+        'debug.gralloc.enable_fb_ubwc': '0',
+        'vendor.gralloc.enable_fb_ubwc': '0',
+        'vendor.gralloc.disable_ubwc': '1',
+        'vendor.display.disable_blit_comp': '1',
+        'vendor.display.disable_scaler': '1',
+        'debug.enable.sglscale': '0',
+        'vendor.display.disable_skip_validate': '1',
+        'sdm.debug.disable_skip_validate': '1',
+        'debug.mdpcomp.maxlayer': '0',
+        'persist.miui.density_v2': '392',
+        'ro.sf.lcd_sec_density': '392',
+        'persist.hwc.mdpcomp.enable': 'false',
+        'ro.qualcomm.cabl': '0',
+        'ro.vendor.display.cabl': '0',
+        'ro.display.enable_pwm_switch': 'false',
+        'persist.sys.smartpower.display.enable': 'false',
+        'persist.sys.smartpower.display_camera_fps_enable': 'false',
+        'persist.sys.hwui.enable_texture_optimize': 'false',
+        'debug.hwui.render_dirty_regions': 'false',
+        'touch.pressure.scale': '0.001',
+        'windowsmgr.max_events_per_sec': '150',
+        'ro.min_pointer_dur': '8',
+        'persist.sys.scrollingcache': '3',
+        'persist.sys.mi.prerender': 'false',
+        'persist.sys.trim_rendernode.enable': 'false',
+        'ro.surface_flinger.use_context_priority': 'true',
+        'ro.surface_flinger.enable_layer_caching': 'false',
+        'ro.surface_flinger.uclamp.min': '128',
         'ro.surface_flinger.max_frame_buffer_acquired_buffers': '3',
         'ro.surface_flinger.has_wide_color_display': 'false',
         'ro.surface_flinger.has_HDR_display': 'false',
-        'ro.surface_flinger.protected_contents': 'true',
+        'ro.surface_flinger.protected_contents': 'false',
         'ro.surface_flinger.use_content_detection_for_refresh_rate': 'false',
         'video.accelerate.hw': '1',
         'debug.egl.hw': '1',
@@ -842,27 +2203,31 @@ def update_build_prop_performance():
         'persist.sf.force_setaffinity.bigcore': '0',
         'ro.miui.affinity.sfui': '0-7',
         'ro.miui.affinity.sfre': '0-7',
-        'persist.sys.computility.cpulevel': '1',
-        'persist.sys.computility.gpulevel': '1',
-        'persist.sys.computilityV2.cpulevel': '1',
-        'persist.sys.computilityV2.gpulevel': '1',
-        'persist.sys.computilityV2.devicelevel': '1',
-        # Adreno 506 / 1080p Balanced HWUI Caches (saves per-process GPU/RAM overhead)
-        'ro.hwui.texture_cache_size': '32',
-        'ro.hwui.layer_cache_size': '16',
-        'ro.hwui.r_buffer_cache_size': '4',
-        'ro.hwui.path_cache_size': '8',
-        'ro.hwui.gradient_cache_size': '1',
-        'ro.hwui.drop_shadow_cache_size': '3',
+        'persist.sys.computility.cpulevel': '2',
+        'persist.sys.computility.gpulevel': '2',
+        'persist.sys.computilityV2.cpulevel': '2',
+        'persist.sys.computilityV2.gpulevel': '2',
+        'persist.sys.computilityV2.devicelevel': '2',
+        'ro.vendor.radio.5g': '0',
+        # Adreno 506 / 1080p Expanded HWUI Caches (reduces draw/atlas churn stalls)
+        'ro.hwui.texture_cache_size': '64',
+        'ro.hwui.layer_cache_size': '32',
+        'ro.hwui.r_buffer_cache_size': '8',
+        'ro.hwui.path_cache_size': '16',
+        'ro.hwui.gradient_cache_size': '2',
+        'ro.hwui.drop_shadow_cache_size': '6',
         'ro.hwui.texture_cache_flushrate': '0.4',
         'ro.hwui.text_small_cache_width': '1024',
         'ro.hwui.text_small_cache_height': '512',
         'ro.hwui.text_large_cache_width': '2048',
         'ro.hwui.text_large_cache_height': '1024',
         'ro.hwui.max_texture_allocation_size': '67108864',
-        # Reduce Memory Without Removing Features
+        'dalvik.vm.heapgrowthlimit': '256m',
+        'dalvik.vm.heapsize': '512m',
+        # RAM & LMKD Optimization for Multitasking & Heavy Global Apps on 3.5-4GB RAM
         'ro.vendor.media_performance_class': '0',
         'ro.odm.build.media_performance_class': '0',
+        'persist.sys.xring_extm.enable': 'false',
         'persist.sys.usap_pool_enabled': 'false',
         'persist.sys.dynamic_usap_enabled': 'false',
         'dalvik.vm.usap_pool_enabled': 'false',
@@ -873,30 +2238,37 @@ def update_build_prop_performance():
         'persist.debug.perfetto.persistent_sysui_tracing_for_bugreport': '0',
         'persist.sys.offlinelog.bootlog': 'false',
         'persist.vendor.ssr.enable_ramdumps': '0',
-        'ro.vendor.qti.sys.fw.bg_apps_limit': '16',
-        'ro.lmk.psi_partial_stall_ms': '70',
-        'ro.lmk.psi_complete_stall_ms': '500',
-        'ro.lmk.thrashing_limit': '50',
+        'ro.vendor.qti.sys.fw.bg_apps_limit': '32',
+        'ro.config.max_starting_bg': '8',
+        'ro.lmk.use_psi': 'true',
+        'ro.lmk.kill_heaviest_task': 'false',
+        'ro.lmk.psi_partial_stall_ms': '150',
+        'ro.lmk.psi_complete_stall_ms': '800',
+        'ro.lmk.thrashing_limit': '100',
         'ro.lmk.thrashing_limit_decay': '10',
-        'ro.lmk.swap_free_low_percentage': '15',
+        'ro.lmk.swap_free_low_percentage': '10',
         'ro.lmk.swap_util_max': '90',
         'persist.sys.perf.gaming_mode': '1',
         'sys.use_fifo_ui': '1',
         # Daisy Native 2G/3G/4G Network & Radio Optimization
         'ro.telephony.default_network': '9,9',
+        'persist.radio.sa.user.enabled': '0',
+        'persist.sys.5g.indicator0': '0',
+        'persist.sys.5g.indicator1': '0',
         'persist.vendor.radio.add_power_save': '0',
         'persist.vendor.radio.data_con_rprt': '1',
         'persist.vendor.radio.bar_evdo': '1',
         'persist.vendor.radio.data_ltd_sys_ind': '1',
         'persist.vendor.radio.ignore_dom_time': '1',
         'persist.vendor.radio.snapshot_enabled': '1',
-        'persist.vendor.radio.snapshot_timer': '3',
-        'persist.vendor.radio.flexmap_type': 'none',
+        'persist.vendor.radio.snapshot_timer': '15',
+        'persist.vendor.radio.flexmap_type': 'dds',
+        'persist.vendor.radio.enable_temp_dds': 'false',
         'ro.ril.enable.amr.wideband': '1',
         'ro.telephony.call_ring.delay': '0',
         'ro.telephony.call_ring.multiple': 'false',
         # Media & Volume Dialog Optimization
-        'debug.stagefright.ccodec': '0',
+        'debug.stagefright.ccodec': '1',
         'debug.stagefright.omx_default_rank': '0',
         'persist.sys.miui.volume_blur': '0',
         # Default Light Theme & Zero Glass Blur
@@ -925,7 +2297,7 @@ def update_build_prop_performance():
         'pm.dexopt.boot-after-ota': 'verify',
         'pm.dexopt.boot-after-mainline-update': 'verify',
         'ro.vendor.qti.sys.fw.bservice_enable': 'true',
-        'ro.vendor.qti.sys.fw.bservice_limit': '5',
+        'ro.vendor.qti.sys.fw.bservice_limit': '16',
         'ro.vendor.qti.sys.fw.bservice_age': '5000',
     }
     for pf in [
@@ -947,7 +2319,145 @@ def update_build_prop_performance():
                 f.write(p_text)
             log(f"  Updated version properties in {os.path.relpath(pf, TARGET)}")
 
-    # Tune system_ext/etc/perfinit.conf so system_perf_init respects MSM8953 memory & dex2oat limits
+    # Rewrite optimized fast-boot daisy_init_defaults.sh & sync (bin -> etc)
+    bin_sh = os.path.join(TARGET, "system/bin/daisy_init_defaults.sh")
+    etc_sh = os.path.join(TARGET, "system/etc/daisy_init_defaults.sh")
+    optimized_sh = """#!/system/bin/sh
+# Daisy (Mi A2 Lite SDM625) HyperOS 4 Fast-Boot & Play Certification Defaults (v34)
+
+# 1. Instant non-blocking per-boot kernel / VM / I/O / GPU / property baseline
+setprop debug.stagefright.ccodec 1
+setprop ro.telephony.default_network 9,9
+setprop ro.vendor.radio.5g 0
+setprop persist.radio.sa.user.enabled 0
+setprop persist.sys.5g.indicator0 0
+setprop persist.sys.5g.indicator1 0
+setprop persist.vendor.radio.flexmap_type dds
+setprop persist.vendor.radio.enable_temp_dds false
+setprop persist.radio.multisim.config dsds
+setprop persist.vendor.radio.multisim.config dsds
+setprop ro.surface_flinger.supports_background_blur 0
+setprop persist.sys.background_blur_supported false
+setprop persist.sys.background_blur_setting 0
+setprop persist.sys.background_blur_enable 0
+setprop ro.miui.has_real_blur 0
+setprop ro.miui.has_blur 0
+setprop persist.sys.real_blur_minify 0
+setprop persist.sys.computility.cpulevel 2
+setprop persist.sys.computility.gpulevel 2
+setprop persist.sys.computilityV2.cpulevel 2
+setprop persist.sys.computilityV2.gpulevel 2
+setprop persist.sys.computilityV2.devicelevel 2
+setprop persist.sys.feature.island 1
+setprop persist.sys.feature.island.animation true
+setprop persist.sys.feature.island.shader false
+setprop persist.sys.xring_extm.enable false
+
+# Spoof verified boot state via resetprop if KernelSU binary is present (Play Integrity helper)
+for rp in /data/adb/ksu/bin/resetprop /sbin/resetprop /vendor/bin/resetprop; do
+    if [ -x "$rp" ]; then
+        "$rp" -n ro.boot.verifiedbootstate green 2>/dev/null
+        "$rp" -n ro.boot.flash.locked 1 2>/dev/null
+        "$rp" -n ro.boot.vbmeta.device_state locked 2>/dev/null
+        "$rp" -n ro.boot.veritymode enforcing 2>/dev/null
+        "$rp" -n ro.build.version.security_patch 2026-06-01 2>/dev/null
+        "$rp" -n ro.vendor.build.type user 2>/dev/null
+        break
+    fi
+done
+
+echo 90 > /proc/sys/vm/swappiness 2>/dev/null
+echo 0 > /proc/sys/vm/page-cluster 2>/dev/null
+echo 80 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null
+echo 32768 > /proc/sys/vm/extra_free_kbytes 2>/dev/null
+echo 16384 > /proc/sys/vm/min_free_kbytes 2>/dev/null
+echo 5 > /proc/sys/vm/dirty_background_ratio 2>/dev/null
+echo 15 > /proc/sys/vm/dirty_ratio 2>/dev/null
+
+# Kernel scheduler & eMMC I/O tuning for smooth 60Hz UI on MSM8953
+echo noop > /sys/block/mmcblk0/queue/scheduler 2>/dev/null
+echo 128 > /sys/block/mmcblk0/queue/read_ahead_kb 2>/dev/null
+echo 0 > /sys/block/mmcblk0/queue/add_random 2>/dev/null
+echo 2 > /sys/block/mmcblk0/queue/rq_affinity 2>/dev/null
+echo 0 > /sys/block/mmcblk0/queue/iostats 2>/dev/null
+echo 85 > /proc/sys/kernel/sched_upmigrate 2>/dev/null
+echo 70 > /proc/sys/kernel/sched_downmigrate 2>/dev/null
+echo 1 > /proc/sys/kernel/sched_autogroup_enabled 2>/dev/null
+echo "0:1689600 1:1689600 2:1689600 3:1689600 4:1401600 5:1401600 6:1401600 7:1401600" > /sys/module/cpu_boost/parameters/input_boost_freq 2>/dev/null
+echo 120 > /sys/module/cpu_boost/parameters/input_boost_ms 2>/dev/null
+echo 1 > /sys/module/cpu_boost/parameters/sched_boost_on_input 2>/dev/null
+echo 6 > /sys/class/kgsl/kgsl-3d0/default_pwrlevel 2>/dev/null
+echo 70 > /sys/class/kgsl/kgsl-3d0/idle_timer 2>/dev/null
+
+# Ensure 2GB ZRAM (lz4) for maximum background app retention & lag-free foreground
+if [ -b /dev/block/zram0 ]; then
+    ZSZ=$(cat /sys/block/zram0/disksize 2>/dev/null)
+    if [ "${ZSZ:-0}" -lt 2000000000 ]; then
+        swapoff /dev/block/zram0 2>/dev/null
+        echo 1 > /sys/block/zram0/reset 2>/dev/null
+        echo lz4 > /dev/block/zram0/comp_algorithm 2>/dev/null
+        echo 2147483648 > /sys/block/zram0/disksize 2>/dev/null
+        mkswap /dev/block/zram0 >/dev/null 2>&1
+        swapon -p 32758 /dev/block/zram0 2>/dev/null
+    fi
+fi
+
+# 2. One-time Settings/PM setup (runs synchronously so oneshot init doesn't kill subshell)
+MARKER=/data/system/daisy_v37c_init_done
+if [ ! -f "$MARKER" ]; then
+    # Normalize any stale 5G preferred_network_mode (e.g. 32/33) to native 2G/3G/4G (9,9)
+    CUR_NET=$(settings get global preferred_network_mode 2>/dev/null)
+    case "$CUR_NET" in
+        *32*|*33*|*23*|*24*|*25*|*26*|*27*|*28*|*29*|*30*|*31*)
+            settings put global preferred_network_mode 9,9 >/dev/null 2>&1
+            settings put global preferred_network_mode1 9 >/dev/null 2>&1
+            settings put global preferred_network_mode2 9 >/dev/null 2>&1
+            ;;
+    esac
+    SOFTAP_XML=/data/misc_ce/0/apexdata/com.android.wifi/WifiConfigStoreSoftAp.xml
+    if [ -f "$SOFTAP_XML" ] && grep -qE 'value="2007"|80211axEnabled.*true|80211beEnabled.*true|name="Band" value="3"' "$SOFTAP_XML" 2>/dev/null; then
+        rm -f "$SOFTAP_XML" 2>/dev/null
+    fi
+    pm enable --user 0 com.miui.face >/dev/null 2>&1
+    pm enable --user 0 com.miui.aod >/dev/null 2>&1
+    pm enable --user 0 com.xiaomi.account >/dev/null 2>&1
+    pm enable --user 0 com.miui.mediaviewer >/dev/null 2>&1
+    settings put system notification_focus_protocol 3 >/dev/null 2>&1
+    settings put system aod_mode 1 >/dev/null 2>&1
+    settings put system aod_tap_to_show_mode 1 >/dev/null 2>&1
+    settings put secure aod_mode 1 >/dev/null 2>&1
+    settings put secure full_screen_aod_notification 1 >/dev/null 2>&1
+    settings put secure doze_enabled 1 >/dev/null 2>&1
+    settings put secure doze_always_on 1 >/dev/null 2>&1
+    settings put secure doze_tap_gesture 1 >/dev/null 2>&1
+    settings put system screen_brightness_mode 0 >/dev/null 2>&1
+    settings put system screen_brightness 128 >/dev/null 2>&1
+    settings put system haptic_feedback_enabled 1 >/dev/null 2>&1
+    settings put system haptic_feedback_intensity 1 >/dev/null 2>&1
+    settings put global background_blur_enable 0 >/dev/null 2>&1
+    settings put global disable_window_blurs 1 >/dev/null 2>&1
+    settings put global transition_animation_scale 0.75 >/dev/null 2>&1
+    settings put global window_animation_scale 0.75 >/dev/null 2>&1
+    settings put global animator_duration_scale 0.75 >/dev/null 2>&1
+    settings put global development_settings_enabled 0 >/dev/null 2>&1
+    settings put secure user_setup_complete 1 >/dev/null 2>&1
+    settings put global device_provisioned 1 >/dev/null 2>&1
+    mkdir -p /data/system 2>/dev/null
+    touch "$MARKER" 2>/dev/null
+    for p in miui.systemui.plugin com.miui.aod com.android.incallui com.android.deskclock com.android.systemui com.miui.home com.android.settings com.android.phone com.xiaomi.account; do
+        cmd package compile -m speed-profile "$p" >/dev/null 2>&1
+    done
+fi
+exit 0
+"""
+    with open(bin_sh, "w", encoding="utf-8") as f:
+        f.write(optimized_sh)
+    os.chmod(bin_sh, 0o755)
+    shutil.copyfile(bin_sh, etc_sh)
+    os.chmod(etc_sh, 0o755)
+    log("  Updated & synced fast non-blocking daisy_init_defaults.sh (bin -> etc).")
+
+    # Tune system_ext/etc/perfinit.conf so system_perf_init respects MSM8953 1.5GB zRAM & dex2oat limits
     perfinit_path = os.path.join(TARGET, "system_ext/etc/perfinit.conf")
     if os.path.exists(perfinit_path):
         with open(perfinit_path, "r", encoding="utf-8") as f:
@@ -955,7 +2465,7 @@ def update_build_prop_performance():
         common = pconf.setdefault("common", {})
         common["extm_on"] = 0
         common["zram_size"] = {
-            "def": 1024, "2": 1024, "3": 2048, "4": 2048,
+            "def": 1024, "2": 1024, "3": 1536, "4": 1536,
             "6": 3072, "8": 4096, "10": 4096, "12": 4096,
             "16": 4096, "18": 4096, "20": 4096, "24": 4096, "32": 4096,
         }
@@ -964,7 +2474,7 @@ def update_build_prop_performance():
         common["bg_dex2oat_threads"] = {k: (1 if k == "1" else 2) for k in ["def", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]}
         with open(perfinit_path, "w", encoding="utf-8") as f:
             json.dump(pconf, f, indent=4)
-        log("  Tuned system_ext/etc/perfinit.conf for Daisy (2GB zram, extm_on=0, dex2oat<=3/4/2 threads).")
+        log("  Tuned system_ext/etc/perfinit.conf for Daisy (1.5GB zram, extm_on=0, dex2oat<=3/4/2 threads).")
 
     log("Applying OxygenOS 15 speed & smoothness properties in build.prop...")
     bp_path = os.path.join(TARGET, "system/build.prop")
@@ -975,8 +2485,8 @@ def update_build_prop_performance():
     if "dalvik.vm.heapsize=36m" in text:
         text = text.replace("dalvik.vm.heapsize=36m", "# dalvik.vm.heapsize=36m (overridden below)")
 
-    # Update composition cache
-    text = re.sub(r"debug\.sf\.disable_client_composition_cache=\d+", "debug.sf.disable_client_composition_cache=0", text)
+    # Update composition cache (disable client composition cache to prevent Adreno 506 blank/flicker frames)
+    text = re.sub(r"debug\.sf\.disable_client_composition_cache=\d+", "debug.sf.disable_client_composition_cache=1", text)
 
     perf_marker = "# OxygenOS 15 Smoothness & Performance Tuning for Daisy"
     perf_block = """
@@ -984,18 +2494,18 @@ def update_build_prop_performance():
 # OxygenOS 15 Smoothness & Performance Tuning for Daisy (SDM625 / 3-4GB RAM)
 # ==============================================================================
 dalvik.vm.heapstartsize=8m
-dalvik.vm.heapgrowthlimit=192m
-dalvik.vm.heapsize=384m
+dalvik.vm.heapgrowthlimit=256m
+dalvik.vm.heapsize=512m
 dalvik.vm.heaptargetutilization=0.75
 dalvik.vm.heapminfree=2m
 dalvik.vm.heapmaxfree=8m
 debug.renderengine.backend=skiagl
-debug.sf.disable_client_composition_cache=0
-debug.sf.predict_hwc_composition_strategy=1
+debug.sf.disable_client_composition_cache=1
+debug.sf.predict_hwc_composition_strategy=0
 debug.sf.recomputecrop=0
 ro.surface_flinger.enable_frame_rate_override=false
 debug.hwui.skia_atrace_enabled=false
-debug.stagefright.ccodec=0
+debug.stagefright.ccodec=1
 debug.stagefright.omx_default_rank=0
 sys.use_fifo_ui=1
 """
@@ -1167,7 +2677,56 @@ def clean_stale_oat_caches():
             os.remove(fp)
             removed_bytes += sz
             log(f"  Removed stale cache: {sf} ({sz:,} bytes)")
-    log(f"  Cleaned total {removed_bytes:,} bytes of stale OAT caches.")
+
+    def archive_has_dex(pkg_path):
+        if os.path.islink(pkg_path) or not os.path.isfile(pkg_path):
+            return False
+        try:
+            with zipfile.ZipFile(pkg_path, "r") as zf:
+                return any(n.startswith("classes") and n.endswith(".dex") for n in zf.namelist())
+        except Exception:
+            return False
+
+    # Reclaim space safely by purging non-boot app/priv-app/framework OAT caches whose parent retains classes*.dex
+    for part in ("system", "system_ext", "product"):
+        for bucket in ("app", "priv-app"):
+            root = os.path.join(TARGET, part, bucket)
+            if not os.path.isdir(root):
+                continue
+            for pkg in os.listdir(root):
+                pkg_dir = os.path.join(root, pkg)
+                sub_oat = os.path.join(pkg_dir, "oat")
+                if not os.path.isdir(sub_oat) or os.path.islink(sub_oat):
+                    continue
+                apks = [os.path.join(pkg_dir, fn) for fn in os.listdir(pkg_dir) if fn.endswith(".apk")]
+                if apks and all(archive_has_dex(a) for a in apks):
+                    dir_sz = sum(os.path.getsize(os.path.join(r, fn)) for r, _, fs in os.walk(sub_oat) for fn in fs)
+                    shutil.rmtree(sub_oat)
+                    removed_bytes += dir_sz
+        fw_base = os.path.join(TARGET, part, "framework")
+        fw_oat = os.path.join(fw_base, "oat")
+        if os.path.isdir(fw_oat) and not os.path.islink(fw_oat):
+            for arch in os.listdir(fw_oat):
+                arch_dir = os.path.join(fw_oat, arch)
+                if not os.path.isdir(arch_dir):
+                    continue
+                for fn in list(os.listdir(arch_dir)):
+                    if fn.startswith("boot"):
+                        continue
+                    fp = os.path.join(arch_dir, fn)
+                    if not os.path.isfile(fp) or os.path.islink(fp):
+                        continue
+                    base = fn[:-9] if fn.endswith(".fsv_meta") else fn
+                    if fn.startswith("apex@"):
+                        if "com.android.virt" in fn or "com.android.compos" in fn or "com.android.uwb" in fn or "com.android.healthfitness" in fn:
+                            removed_bytes += os.path.getsize(fp)
+                            os.unlink(fp)
+                        continue
+                    stem = base.rsplit(".", 1)[0]
+                    if archive_has_dex(os.path.join(fw_base, stem + ".jar")):
+                        removed_bytes += os.path.getsize(fp)
+                        os.unlink(fp)
+    log(f"  Cleaned total {removed_bytes:,} bytes of stale/reclaimable OAT caches.")
 
 
 
@@ -1207,6 +2766,10 @@ def patch_libmeminfo():
 def patch_miui_systemui():
     log("[*] Patching authentic Pandora MiuiSystemUI.apk (NotificationProvider NPE fix & SafemodeController eliminated)...")
     apk = os.path.join(TARGET, "system_ext/priv-app/MiuiSystemUI/MiuiSystemUI.apk")
+    oat_dir = os.path.join(TARGET, "system_ext/priv-app/MiuiSystemUI/oat")
+    if os.path.exists(oat_dir):
+        shutil.rmtree(oat_dir, ignore_errors=True)
+        log("  Removed stale system_ext/priv-app/MiuiSystemUI/oat cache.")
     src_apk = os.path.join(WORKSPACE, "pandora_extracted/system_ext/priv-app/MiuiSystemUI/MiuiSystemUI.apk")
     assert os.path.exists(src_apk), f"Missing {src_apk}"
     shutil.copyfile(src_apk, apk)
@@ -1214,7 +2777,7 @@ def patch_miui_systemui():
     with open(apk, "rb") as f:
         apk_data = bytearray(f.read())
 
-    # 1. Patch classes2.dex NotificationProvider.registerContentObserversWithRetry
+    # 1. Patch classes2.dex NotificationProvider.registerContentObserversWithRetry & preserve status bar network/battery icons during Hyper Island
     c2_off = 11570608
     c2_sz = 11554664
     c2 = bytearray(apk_data[c2_off : c2_off + c2_sz])
@@ -1226,6 +2789,23 @@ def patch_miui_systemui():
     struct.pack_into("<H", c2, 0x5fe928 + 16 + 37 * 2, 0x0029)
     struct.pack_into("<H", c2, 0x5fe928 + 16 + 38 * 2, 0x0037)
     # Keep PluginDependency.get virtual so Pandora MIUISystemUIPlugin.apk ABI matches 1:1.
+
+    # Hyper Island StatusBar Fix: prevent MiuiStatusIconContainer (network/signal/Wi-Fi/battery) and NotificationContainer from hiding/translating when Island displays.
+    def _void_c2_method(code_item_off, exp_prefix_hex):
+        insns_sz = struct.unpack_from("<I", c2, code_item_off + 12)[0]
+        body = code_item_off + 16
+        assert c2[body : body + len(bytes.fromhex(exp_prefix_hex))] == bytes.fromhex(exp_prefix_hex), (
+            f"Unexpected MiuiSystemUI bytes @ 0x{code_item_off:x}: {c2[body:body+8].hex()}"
+        )
+        struct.pack_into("<H", c2, code_item_off + 4, 0)  # outs = 0
+        c2[body : body + 2] = b"\x0e\x00"  # return-void
+        c2[body + 2 : body + insns_sz * 2] = b"\x00\x00" * (insns_sz - 1)
+
+    _void_c2_method(0x5b2e90 - 16, "6e10c806")  # IslandMonitor$RealContainerIslandMonitor.updateContainerSize
+    _void_c2_method(0x5b2834 - 16, "54a02db4")  # IslandMonitor$NotificationContainerIslandMonitor.updateContainerSize
+    _void_c2_method(0x6e8bac - 16, "5490efe6")  # IslandStretchAnimation.onIslandStatusChanged
+    _void_c2_method(0x6e8fa0 - 16, "6300c5f7")  # IslandStretchAnimation.setTranslationX
+    log("  Neutralized IslandMonitor/IslandStretchAnimation hiding so network/Wi-Fi/battery icons stay visible.")
 
     sha1_2 = hashlib.sha1(c2[32:]).digest()
     c2[12:32] = sha1_2
@@ -1256,6 +2836,43 @@ def patch_miui_systemui():
     patch_method(c3, 0x50cf1c, "void")
     patch_method(c3, 0x50cfc4, "void")
     patch_method(c3, 0x50d0b4, "void")
+
+    # Enable native lockscreen wave/lightning charging animation on MSM8953/10W
+    # ChargeUtils.supportWaveChargeAnimation() @ 0x3c1bf0: bypass DeviceLevel == 2 gate
+    assert c3[0x3c1bf0 : 0x3c1bf8] in (
+        bytes.fromhex("3310040012100f00"),
+        bytes.fromhex("0000000012100f00"),
+    ), f"Unexpected supportWaveChargeAnimation bytes: {c3[0x3c1bf0:0x3c1bf8].hex()}"
+    c3[0x3c1bf0 : 0x3c1bf4] = bytes.fromhex("00000000")
+    log("  Enabled native lockscreen charging animation (ChargeUtils.supportWaveChargeAnimation).")
+
+    # Center lockscreen charging percentage inside wave circle:
+    # MiuiChargeAnimationView.init() @ 0x3c5b4e hardcodes setTranslationX(299.0f = 0x43958000); reset to 0.0f.
+    b_tx = c3[0x3c5b4e : 0x3c5b54]
+    assert b_tx in (bytes.fromhex("140000809543"), bytes.fromhex("140000000000")), (
+        f"Unexpected MiuiChargeAnimationView.init bytes at 0x3c5b4e: {b_tx.hex()}"
+    )
+    c3[0x3c5b4e : 0x3c5b54] = bytes.fromhex("140000000000")
+    log("  Centered lockscreen charging % (MiuiChargeAnimationView translationX = 0.0f).")
+
+    # Restore TurbulenceNoiseAnimationConfig.equals() @ 0x277348 to authentic Pandora float 0.42f (0x3ed70a3d)
+    b_island = c3[0x277348 : 0x27734e]
+    assert b_island in (
+        bytes.fromhex("14013d0ad73e"),
+        bytes.fromhex("1401c3f5a83e"),
+        bytes.fromhex("14018fc2753e"),
+        bytes.fromhex("14010ad7233e"),
+    ), f"Unexpected TurbulenceNoiseAnimationConfig bytes at 0x277348: {b_island.hex()}"
+    c3[0x277348 : 0x27734e] = bytes.fromhex("14013d0ad73e")
+    log("  Restored MiuiSystemUI TurbulenceNoiseAnimationConfig.equals() to original 0.42f.")
+
+    # Force ChargeUtils.SUPPORT_CHARGE_SHADER = false so VideoChargeView is used instead of laggy/broken shader
+    b_cs = c3[0x3c1cf4 : 0x3c1cfc]
+    assert b_cs in (bytes.fromhex("6e10a0bc00000a00"), bytes.fromhex("1200000000000000")), (
+        f"Unexpected ChargeUtils.<clinit> bytes at 0x3c1cf4: {b_cs.hex()}"
+    )
+    c3[0x3c1cf4 : 0x3c1cfc] = bytes.fromhex("1200000000000000")
+    log("  Forced ChargeUtils.SUPPORT_CHARGE_SHADER = false (VideoChargeView).")
 
     sha1_3 = hashlib.sha1(c3[32:]).digest()
     c3[12:32] = sha1_3
@@ -1356,10 +2973,8 @@ def patch_miui_home():
     full_code = bytes.fromhex(code_prefix + new_inject)
     assert len(full_code) == 88
     c1[0x63436c + 16 : 0x63436c + 16 + 88] = full_code
-    patch_method(c1, 0x748f5c, False)   # isBlurSupported
-    patch_method(c1, 0x748ee4, False)   # isBackgroundBlurSupported
-    patch_method(c1, 0x748fe8, True)    # isNotSupportBlurDevice
-    patch_method(c1, 0x748f90, False)   # isFolderBlurSupported
+    # Keep lightweight SF single-pass glass UI methods (isBlurSupported, isBackgroundBlurSupported, isFolderBlurSupported, isNotSupportBlurDevice) intact;
+    # keep heavy multi-pass/shader blur off so Adreno 506 never lags!
     patch_method(c1, 0x7490c4, False)   # isThreeLayerBlurSupported
     patch_method(c1, 0x749130, False)   # isWidgetBlurSupported
     patch_method(c1, 0x74ed28, False)   # shouldApplyBlur
@@ -1372,6 +2987,38 @@ def patch_miui_home():
     c1[0x74aa0a:0x74aa2e] = b"\x00" * 36
     patch_method(c1, 0x74ac54, False)   # isHighAnimationRate -> false (zero flagship shader/spring stutter on SDM625)
     patch_method(c1, 0x74ac98, False)   # isLowAnimationRate (code_item at 0x74ac98, body at 0x74aca8)
+    patch_method(c1, 0x7c072c, True)    # DeviceConfig.isShowSystemNavTypePreferenceInMiuiSettings -> true (Home settings -> System navigation)
+
+    # Fix Recents blank white previews on Android 17:
+    # TaskSnapshotCompatVV.getTaskSnapshotInstance(I) @ 0x62acb8 (insns=50, tries=1 kept intact) -> returns android.window.TaskSnapshotManager.getInstance()
+    m1_hex = (
+        "1c00ce0d" "6e10e9f70000" "0c00"
+        "13010c00" "13021300" "6e30c6f81002" "0c00"
+        "1a011184" "6e20aaf80100" "0c00"
+        "7110f1f50000" "0c00"
+        "39000400" "1200" "1100"
+        "1c01d925" "1a02c5ad" "1203" "1204"
+        "7705eef50000" "0c00" "1100"
+    )
+    m1_bytes = bytes.fromhex(m1_hex) + b"\x00\x00" * 10 + bytes.fromhex("1100")
+    assert len(m1_bytes) == 100
+    c1[0x62acb8 + 16 : 0x62acb8 + 16 + 100] = m1_bytes
+
+    # TaskSnapshotManager.getTaskSnapshotInstance(Task$TaskKey) @ 0x62ae30 (insns=59) -> calls TaskSnapshotManager.getTaskSnapshot(taskKey.id, 1)
+    m2_hex = (
+        "5286fd4d" "1200" "71103f5f0000" "0c01"
+        "39010300" "1101"
+        "6e1080f80100" "0c00"
+        "1a02eeb6" "1c03d925"
+        "1224" "2344c329" "620759a9" "1208" "4d070408" "1218" "4d070408"
+        "1225" "2355c829" "71103af80600" "0c07" "1208" "4d070508"
+        "1218" "71103af80800" "0c07" "4d070508"
+        "7706fdf50000" "0c00" "1100"
+    )
+    m2_bytes = bytes.fromhex(m2_hex) + b"\x00\x00" * 8
+    assert len(m2_bytes) == 118
+    struct.pack_into("<HHHHII", c1, 0x62ae30, 9, 1, 6, 0, 0, 59)
+    c1[0x62ae30 + 16 : 0x62ae30 + 16 + 118] = m2_bytes
 
     sha1 = hashlib.sha1(c1[32:]).digest()
     c1[12:32] = sha1
@@ -1395,10 +3042,7 @@ def patch_miui_home():
     patch_method(c2, 0x4efac4, False)   # needEnterSafeMode
     patch_method(c2, 0x4ef760, "void")  # enterSafeMode
     patch_method(c2, 0x4f053c, "void")  # onEnterSafeMode
-    patch_method(c2, 0x4f05a8, "void")  # putForceFSGNavBar
-    patch_method(c2, 0x4baf28, False)   # FloatingIconViewBlurUtils.isSupportBlur
-    patch_method(c2, 0x6fbe48, False)   # MiuiBlurUiHelper.isEnableBlur
-    patch_method(c2, 0x6fbe60, False)   # MiuiBlurUiHelper.isSupportBlur
+    # Preserve authentic putForceFSGNavBar (0x4f05a8) & MiuiBlurUiHelper/FloatingIconViewBlurUtils so dock/folders have crisp Glass UI!
     # Set outs=0 on void-patched InputConsumer methods to avoid VerifyError
     struct.pack_into("<H", c2, 0x466414 + 4, 0)
     struct.pack_into("<H", c2, 0x46d8b4 + 4, 0)
@@ -1446,6 +3090,47 @@ def patch_miui_home():
                 verify_dex_bytes(z.read(item.filename), f"MiuiHome:{item.filename}")
     log("  MiuiHome.apk classes.dex, classes2.dex, and resources.arsc patched and verified cleanly.")
 
+def patch_framework_jar():
+    """Patch android.window.TaskSnapshot.getHardwareBuffer() in framework.jar classes5.dex to return mSnapshot instead of null (fixes black Recents)."""
+    log("[*] Patching framework.jar TaskSnapshot.getHardwareBuffer() -> return mSnapshot...")
+    src_jar = os.path.join(WORKSPACE, "pandora_extracted/system/system/framework/framework.jar")
+    dst_jar = os.path.join(TARGET, "system/framework/framework.jar")
+    assert os.path.exists(src_jar), f"Missing {src_jar}"
+    shutil.copyfile(src_jar, dst_jar)
+    os.chmod(dst_jar, 0o644)
+
+    with open(dst_jar, "rb") as f:
+        jar_data = bytearray(f.read())
+
+    c5_lh, c5_off, c5_size, c5_cd = 0x252a58c, 0x252a5b8, 9383032, 0x3102023
+    assert jar_data[c5_off : c5_off + 4] == b"dex\n", "framework.jar classes5.dex offset mismatch!"
+    dex = bytearray(jar_data[c5_off : c5_off + c5_size])
+
+    # android.window.TaskSnapshot.getHardwareBuffer() @ 0x25ed30 (regs=3, ins=1, outs=2, tries=0, insns=9)
+    coff = 0x25ed30
+    regs, ins, outs, tries, _, insns = struct.unpack_from("<HHHHII", dex, coff)
+    assert (regs, ins, tries, insns) == (3, 1, 0, 9), f"Unexpected TaskSnapshot.getHardwareBuffer hdr: {regs},{ins},{tries},{insns}"
+    assert dex[coff + 16 : coff + 34] == bytes.fromhex("1a00657c1a01dfd67120c60c100012001100"), (
+        f"Unexpected TaskSnapshot.getHardwareBuffer insns: {dex[coff+16:coff+34].hex()}"
+    )
+    struct.pack_into("<H", dex, coff + 4, 0)  # outs = 0
+    dex[coff + 16 : coff + 34] = bytes.fromhex("54201e1f1100") + b"\x00\x00" * 6
+
+    dex[12:32] = hashlib.sha1(dex[32:]).digest()
+    struct.pack_into("<I", dex, 8, zlib.adler32(dex[12:]) & 0xffffffff)
+    c5_crc = zlib.crc32(dex) & 0xffffffff
+    jar_data[c5_off : c5_off + c5_size] = dex
+    struct.pack_into("<I", jar_data, c5_lh + 14, c5_crc)
+    struct.pack_into("<I", jar_data, c5_cd + 16, c5_crc)
+
+    with open(dst_jar, "wb") as f:
+        f.write(jar_data)
+    with zipfile.ZipFile(dst_jar, "r") as z:
+        assert z.testzip() is None, "framework.jar testzip failed!"
+        verify_dex_bytes(z.read("classes5.dex"), "framework.jar:classes5.dex")
+    log("  framework.jar TaskSnapshot.getHardwareBuffer() patched & verified cleanly.")
+
+
 def patch_miui_framework_hiddenapi():
     """Clear BLOCKED hiddenapi flags on ThemeValues in miui-framework.jar and whitelist core MIUI apps."""
     log("[*] Patching miui-framework.jar hiddenapi flags (ThemeValues) and updating miui_whitelist.xml...")
@@ -1470,6 +3155,32 @@ def patch_miui_framework_hiddenapi():
     tv_off = 0x71e30b
     assert dex[tv_off : tv_off + 22] == b"\x02" * 22, f"Unexpected ThemeValues hiddenapi bytes: {dex[tv_off:tv_off+22].hex()}"
     dex[tv_off : tv_off + 22] = b"\x00" * 22
+
+    # Fix HyperOSCustFeatureResolve.getService() @ 0x319564 returning null -> return IHyperOSCustFeatureResolve$Default singleton
+    # Keep tries=2, outs=1, monitor-enter/exit, and try[0]=[0x03..0x15), try[1]=[0x18..0x19) boundaries 100% intact!
+    cust_off = 0x319564
+    cust_regs, cust_ins, cust_outs, cust_tries, _, cust_insns = struct.unpack_from("<HHHHII", dex, cust_off)
+    assert (cust_regs, cust_ins, cust_outs, cust_tries, cust_insns) == (3, 0, 1, 2, 26), (
+        f"Unexpected getService header: {cust_regs}, {cust_ins}, {cust_outs}, {cust_tries}, {cust_insns}"
+    )
+    assert dex[cust_off + 16 : cust_off + 24] == bytes.fromhex("1c00b8151d006201"), "Unexpected HyperOSCustFeatureResolve.getService bytes!"
+    # Replace words 0x07..0x13 (24 bytes at cust_off+16+14 .. cust_off+16+38) inside try[0]
+    cust_inner = bytes.fromhex(
+        "2201b915"          # 0x07: new-instance v1, IHyperOSCustFeatureResolve$Default (0x15b9)
+        "70103b8d0100"      # 0x09: invoke-direct {v1}, IHyperOSCustFeatureResolve$Default.<init> (0x8d3b)
+        "6901d865"          # 0x0c: sput-object v1, sService (0x65d8)
+        "00000000000000000000"  # 0x0e..0x13: nop padding
+    )
+    assert len(cust_inner) == 24
+    dex[cust_off + 16 + 14 : cust_off + 16 + 38] = cust_inner
+    log("  Patched HyperOSCustFeatureResolve.getService() to return $Default stub (tries=2 preserved, 0 NPEs).")
+
+    # Fix 4G status bar signal showing 0 bars: MiuiSignalStrengthUtils.getSignalBarNumber() -> 4 (matches 4-element thresholds & 4-bar SystemUI icons)
+    sig_orig = bytes.fromhex("1b0007180100124171202e8d10000a000f00")
+    assert dex[0x1ceb88 + 16 : 0x1ceb88 + 34] == sig_orig, f"Unexpected getSignalBarNumber bytes: {dex[0x1ceb88+16:0x1ceb88+34].hex()}"
+    struct.pack_into("<HI", dex, 0x1ceb88 + 4, 0, 0)  # outs=0, debug_info_off=0
+    dex[0x1ceb88 + 16 : 0x1ceb88 + 34] = bytes.fromhex("12400f00") + b"\x00" * 14
+    log("  Patched MiuiSignalStrengthUtils.getSignalBarNumber() -> 4 bars.")
 
     dex[12:32] = hashlib.sha1(dex[32:]).digest()
     struct.pack_into("<I", dex, 8, zlib.adler32(dex[12:]) & 0xffffffff)
@@ -1500,6 +3211,11 @@ def patch_miui_framework_hiddenapi():
         "com.miui.miwallpaper",
         "com.miui.securitycenter",
         "com.miui.aod",
+        "com.xiaomi.account",
+        "com.miui.cloudservice",
+        "com.miui.micloudsync",
+        "com.xiaomi.xmsf",
+        "com.miui.mediaviewer",
     ]
     added = []
     for pkg in wl_pkgs:
@@ -1511,6 +3227,55 @@ def patch_miui_framework_hiddenapi():
         f.write(wl_text)
     os.chmod(dst_wl, 0o644)
     log(f"  Updated miui_whitelist.xml (added: {added}).")
+
+def install_recompiled_boot_image():
+    """Install recompiled arm64/arm boot images and updated boot-image.prof matching patched framework jars."""
+    log("[*] Installing recompiled arm64 and arm ART boot images into system/framework...")
+    src_root = os.path.join(WORKSPACE, "boot_image_patched")
+    assert os.path.isdir(src_root), f"Missing {src_root}"
+
+    fw_dir = os.path.join(TARGET, "system/framework")
+    arm64_dir = os.path.join(fw_dir, "arm64")
+    arm_dir = os.path.join(fw_dir, "arm")
+
+    # Purge old boot* artifacts (and stale boot*.fsv_meta for modified images) cleanly before copying new ones
+    for d in (fw_dir, arm64_dir, arm_dir):
+        for fn in os.listdir(d):
+            if fn.startswith("boot"):
+                os.unlink(os.path.join(d, fn))
+
+    src64 = os.path.join(src_root, "arm64")
+    src32 = os.path.join(src_root, "arm")
+    count = 0
+    for fn in sorted(os.listdir(src64)):
+        if fn.endswith(".vdex"):
+            dst_vdex = os.path.join(fw_dir, fn)
+            shutil.copyfile(os.path.join(src64, fn), dst_vdex)
+            os.chmod(dst_vdex, 0o644)
+            os.symlink(f"../{fn}", os.path.join(arm64_dir, fn))
+            os.symlink(f"../{fn}", os.path.join(arm_dir, fn))
+        elif fn.endswith(".art") or fn.endswith(".oat"):
+            for arch_src, arch_dst in ((src64, arm64_dir), (src32, arm_dir)):
+                dst_f = os.path.join(arch_dst, fn)
+                shutil.copyfile(os.path.join(arch_src, fn), dst_f)
+                os.chmod(dst_f, 0o644)
+        else:
+            raise AssertionError(f"Unexpected boot image file: {fn}")
+        count += 1
+
+    prof_src = os.path.join(src_root, "boot-image.prof")
+    prof_dst = os.path.join(TARGET, "system/etc/boot-image.prof")
+    shutil.copyfile(prof_src, prof_dst)
+    os.chmod(prof_dst, 0o644)
+    prof_fsv = prof_dst + ".fsv_meta"
+    if os.path.exists(prof_fsv):
+        os.unlink(prof_fsv)
+
+    assert os.path.exists(os.path.join(arm64_dir, "boot.art"))
+    assert os.path.exists(os.path.join(arm64_dir, "boot-framework-adservices.art"))
+    assert os.path.exists(os.path.join(arm_dir, "boot.art"))
+    assert os.path.exists(os.path.join(fw_dir, "boot-framework.vdex"))
+    log(f"  Installed {count} recompiled boot image components for arm64 + arm cleanly.")
 
 def patch_miui_wallpaper():
     log("[*] Ensuring MiWallpaper.apk has WallpaperServiceController.e patched and signed, and 1 default wallpaper configured...")
@@ -1621,7 +3386,7 @@ def restore_miui_aod():
     if os.path.exists(oat_dir):
         shutil.rmtree(oat_dir, ignore_errors=True)
 
-    need_extract = not os.path.exists(dst_apk) or os.path.getsize(dst_apk) < 10_000_000
+    need_extract = not os.path.exists(dst_apk) or os.path.getsize(dst_apk) < 10_000_000 or os.path.getsize(dst_apk) > 62_000_000
     if need_extract:
         assert os.path.exists(prod_img), f"Missing {prod_img} to extract MIUIAod.apk!"
         tmp_apk = dst_apk + ".tmp"
@@ -1635,6 +3400,36 @@ def restore_miui_aod():
         log(f"  Extracted authentic Pandora MIUIAod.apk ({os.path.getsize(dst_apk):,} bytes).")
     os.chmod(dst_apk, 0o644)
 
+    with open(dst_apk, "rb") as f:
+        need_sign = b"APK Sig Block 42" not in f.read()
+
+    # Patch DoubleTapHelper.onTouchEvent @ 0x499e6a: single-tap wake (39061b00 -> 38063600)
+    with zipfile.ZipFile(dst_apk, "r") as zin:
+        c1_aod = bytearray(zin.read("classes.dex"))
+        if c1_aod[0x499e6a : 0x499e6e] == bytes.fromhex("39061b00"):
+            c1_aod[0x499e6a : 0x499e6e] = bytes.fromhex("38063600")
+            c1_aod[12:32] = hashlib.sha1(c1_aod[32:]).digest()
+            c1_aod[8:12] = struct.pack("<I", zlib.adler32(c1_aod[12:]) & 0xffffffff)
+            tmp_aod = dst_apk + ".tmp"
+            with zipfile.ZipFile(tmp_aod, "w") as zout:
+                for info in zin.infolist():
+                    data = bytes(c1_aod) if info.filename == "classes.dex" else zin.read(info.filename)
+                    zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+                    zi.compress_type = info.compress_type
+                    zi.external_attr = info.external_attr
+                    zout.writestr(zi, data)
+            os.replace(tmp_aod, dst_apk)
+            need_sign = True
+            log("  Patched MIUIAod DoubleTapHelper.onTouchEvent for single-tap wake.")
+        else:
+            assert c1_aod[0x499e6a : 0x499e6e] == bytes.fromhex("38063600"), (
+                f"Unexpected DoubleTapHelper bytes: {c1_aod[0x499e6a:0x499e6e].hex()}"
+            )
+
+    if need_sign:
+        sign_apk_v2(dst_apk, store_dex=False)
+    os.chmod(dst_apk, 0o644)
+
     with zipfile.ZipFile(dst_apk, "r") as z:
         assert z.testzip() is None, "MIUIAod.apk testzip failed!"
         for item in z.infolist():
@@ -1642,9 +3437,227 @@ def restore_miui_aod():
                 verify_dex_bytes(z.read(item.filename), f"MIUIAod:{item.filename}")
     log("  MIUIAod.apk verified cleanly (KEYGUARD_EDITOR ready).")
 
+
+def _patch_arsc_res_values(arsc_bytes, updates_by_key, string_replacements=None, key_replacements=None):
+    """Safely update string pool entries, key pool entries, and scalar resource entries in a resources.arsc binary."""
+    arsc = bytearray(arsc_bytes)
+
+    def read_utf8_pool(buf, pool_pos):
+        ct, hs, cs, scnt, stcnt, flags, sstart, _ = struct.unpack("<HHIIIIII", buf[pool_pos : pool_pos + 28])
+        assert ct == 0x0001
+        utf8 = bool(flags & 0x100)
+        base = pool_pos + sstart
+        offs = struct.unpack(f"<{scnt}I", buf[pool_pos + 28 : pool_pos + 28 + scnt * 4])
+        items = []
+        for o in offs:
+            p = base + o
+            if utf8:
+                p += 2 if (buf[p] & 0x80) else 1
+                bl = buf[p]
+                if bl & 0x80:
+                    bl = ((bl & 0x7f) << 8) | buf[p + 1]
+                    p += 2
+                else:
+                    p += 1
+                items.append(buf[p : p + bl].decode("utf-8", errors="replace"))
+            else:
+                cl = struct.unpack("<H", buf[p : p + 2])[0]
+                p += 2
+                items.append(buf[p : p + cl * 2].decode("utf-16le", errors="replace"))
+        return items, hs, cs, scnt, stcnt, flags, sstart
+
+    def rebuild_utf8_pool(items, hs, flags, sstart):
+        def enc_len(n):
+            return bytes([n]) if n < 0x80 else bytes([0x80 | (n >> 8), n & 0xff])
+
+        blob = bytearray()
+        new_offs = []
+        for s in items:
+            raw_s = s.encode("utf-8")
+            new_offs.append(len(blob))
+            blob += enc_len(len(s)) + enc_len(len(raw_s)) + raw_s + b"\x00"
+        while (sstart + len(blob)) % 4 != 0:
+            blob += b"\x00"
+        new_cs = sstart + len(blob)
+        hdr = struct.pack("<HHIIIIII", 0x0001, hs, new_cs, len(items), 0, flags, sstart, 0)
+        return hdr + struct.pack(f"<{len(items)}I", *new_offs) + blob
+
+    if string_replacements:
+        items, hs, cs, scnt, stcnt, flags, sstart = read_utf8_pool(arsc, 12)
+        assert (flags & 0x100) and stcnt == 0, "Expected unstyled UTF-8 global string pool"
+        changed = False
+        for idx, val in enumerate(items):
+            if val in string_replacements:
+                items[idx] = string_replacements[val]
+                changed = True
+        if changed:
+            new_pool = rebuild_utf8_pool(items, hs, flags, sstart)
+            delta = len(new_pool) - cs
+            old_total = struct.unpack("<I", arsc[4:8])[0]
+            arsc = bytearray(arsc[:12]) + new_pool + bytearray(arsc[12 + cs :])
+            struct.pack_into("<I", arsc, 4, old_total + delta)
+
+    pos = 12
+    pkg_pos = None
+    key_pool = []
+    while pos + 8 <= len(arsc):
+        ct, hs, cs = struct.unpack("<HHI", arsc[pos : pos + 8])
+        if ct == 0x0200:
+            pkg_pos = pos
+            pos += hs
+            continue
+        if ct == 0x0001 and pos > 12:
+            strs, phs, pcs, _, pstcnt, pflags, psstart = read_utf8_pool(arsc, pos)
+            if key_replacements and (pflags & 0x100) and pstcnt == 0 and any(k in strs for k in key_replacements):
+                changed_k = False
+                for idx, val in enumerate(strs):
+                    if val in key_replacements:
+                        strs[idx] = key_replacements[val]
+                        changed_k = True
+                if changed_k:
+                    new_kpool = rebuild_utf8_pool(strs, phs, pflags, psstart)
+                    kdelta = len(new_kpool) - pcs
+                    old_total = struct.unpack("<I", arsc[4:8])[0]
+                    arsc = bytearray(arsc[:pos]) + new_kpool + bytearray(arsc[pos + pcs :])
+                    struct.pack_into("<I", arsc, 4, old_total + kdelta)
+                    if pkg_pos is not None:
+                        old_pkg_cs = struct.unpack("<I", arsc[pkg_pos + 4 : pkg_pos + 8])[0]
+                        struct.pack_into("<I", arsc, pkg_pos + 4, old_pkg_cs + kdelta)
+                    cs = len(new_kpool)
+            if any(k in strs for k in updates_by_key):
+                key_pool = strs
+        elif ct == 0x0201 and key_pool:
+            ecnt, estart = struct.unpack("<II", arsc[pos + 12 : pos + 20])
+            eoffs = struct.unpack(f"<{ecnt}I", arsc[pos + hs : pos + hs + ecnt * 4])
+            ebase = pos + estart
+            for eo in eoffs:
+                if eo == 0xffffffff:
+                    continue
+                ep = ebase + eo
+                _, _, kidx = struct.unpack("<HHI", arsc[ep : ep + 8])
+                if kidx < len(key_pool) and key_pool[kidx] in updates_by_key:
+                    struct.pack_into("<I", arsc, ep + 12, updates_by_key[key_pool[kidx]])
+        if cs == 0:
+            break
+        pos += cs
+    return bytes(arsc)
+
+
+def patch_aod_support():
+    """Enable native HyperOS Always-On Display via MiuiDozeService overlay and device_features."""
+    log("[*] Enabling native HyperOS Always-On Display (MiuiDozeService + device_features)...")
+    for rel in ["product/etc/device_features/daisy.xml", "system/etc/device_features/daisy.xml"]:
+        xml_path = os.path.join(TARGET, rel)
+        assert os.path.exists(xml_path), f"Missing {rel}"
+        with open(xml_path, "r", encoding="utf-8") as f:
+            xml = f.read()
+        xml = xml.replace('<bool name="support_aod">false</bool>', '<bool name="support_aod">true</bool>')
+        xml = xml.replace('<bool name="support_realtime_blur">false</bool>', '<bool name="support_realtime_blur">true</bool>')
+        xml = xml.replace('<bool name="support_background_blur">false</bool>', '<bool name="support_background_blur">true</bool>')
+        if 'name="is_default_aodswitch_on"' not in xml:
+            xml = xml.replace(
+                '<bool name="support_aod">true</bool>\n',
+                '<bool name="support_aod">true</bool>\n    <bool name="is_default_aodswitch_on">true</bool>\n',
+                1,
+            )
+        if 'name="support_new_charge_animation"' not in xml:
+            xml = xml.replace(
+                '<bool name="support_aod">true</bool>\n',
+                '<bool name="support_aod">true</bool>\n    <bool name="support_new_charge_animation">true</bool>\n',
+                1,
+            )
+        assert '<bool name="support_aod">true</bool>' in xml and '<bool name="support_aod">false</bool>' not in xml
+        with open(xml_path, "w", encoding="utf-8") as f:
+            f.write(xml)
+        log(f"  Updated {rel}: support_aod=true, is_default_aodswitch_on=true, support_new_charge_animation=true.")
+
+    def update_overlay_apk(rel_apk, updates_by_key, string_replacements=None, key_replacements=None):
+        apk_path = os.path.join(TARGET, rel_apk)
+        assert os.path.exists(apk_path), f"Missing overlay {rel_apk}"
+        with zipfile.ZipFile(apk_path, "r") as zin:
+            new_arsc = _patch_arsc_res_values(
+                zin.read("resources.arsc"),
+                updates_by_key,
+                string_replacements=string_replacements,
+                key_replacements=key_replacements,
+            )
+            tmp = apk_path + ".aod_tmp"
+            with zipfile.ZipFile(tmp, "w") as zout:
+                for item in zin.infolist():
+                    if item.filename == "resources.arsc":
+                        zi = zipfile.ZipInfo("resources.arsc", item.date_time)
+                        zi.compress_type = zipfile.ZIP_STORED
+                        zout.writestr(zi, new_arsc)
+                    else:
+                        zout.writestr(item, zin.read(item.filename))
+        os.replace(tmp, apk_path)
+        sign_apk_v2(apk_path)
+        with zipfile.ZipFile(apk_path, "r") as zchk:
+            assert zchk.testzip() is None, f"{rel_apk} testzip failed!"
+            arsc_chk = zchk.read("resources.arsc")
+            if string_replacements:
+                for target_s in string_replacements.values():
+                    if target_s:
+                        assert target_s.encode("utf-8") in arsc_chk, f"Missing {target_s} in {rel_apk}"
+            if key_replacements:
+                for target_k in key_replacements.values():
+                    assert target_k.encode("utf-8") in arsc_chk, f"Missing key {target_k} in {rel_apk}"
+        os.chmod(apk_path, 0o644)
+        log(f"  Patched and v2-signed {rel_apk} cleanly.")
+
+    update_overlay_apk(
+        "product/overlay/FrameworksResCommon_Sys.apk",
+        updates_by_key={
+            "config_dozeAlwaysOnEnabled": 0xffffffff,
+            "config_dreamsSupported": 0xffffffff,
+            "config_dreamsEnabledByDefault": 0xffffffff,
+            "config_dozeAfterScreenOffByDefault": 0xffffffff,
+            "config_telephony5gNonStandalone": 0x00000000,
+            "config_telephony5gStandalone": 0x00000000,
+            "config_wifi_dual_sap_mode_enabled": 0x00000000,
+            "config_screenBrightnessDoze": 28,
+            "config_defaultPeakRefreshRate": 60,
+        },
+        string_replacements={
+            "com.android.systemui/com.android.systemui.doze.DozeService": "com.android.systemui/com.android.keyguard.doze.MiuiDozeService",
+        },
+        key_replacements={
+            "config_dozeAfterScreenOff": "config_dreamsSupported",
+            "config_bluetooth_hfp_inband_ringing_support": "config_dreamsEnabledByDefault",
+            "config_bluetooth_le_peripheral_mode_supported": "config_dozeAfterScreenOffByDefault",
+        },
+    )
+    min_float_bits = struct.unpack("<I", struct.pack("<f", 6.0 / 254.0))[0]
+    default_float_bits = struct.unpack("<I", struct.pack("<f", 0.5))[0]
+    max_float_bits = struct.unpack("<I", struct.pack("<f", 1.0))[0]
+    update_overlay_apk(
+        "product/overlay/AospFrameworkResOverlay.apk",
+        updates_by_key={
+            "config_dozeAlwaysOnEnabled": 0xffffffff,
+            "config_defaultPeakRefreshRate": 60,
+            "config_powerDecoupleAutoSuspendModeFromDisplay": 0x00000000,
+            "config_screenBrightnessSettingMinimum_hyper": 7,
+            "config_screenBrightnessDim_hyper": 7,
+            "config_screenBrightnessSettingDefault_hyper": 128,
+            "config_screenBrightnessSettingMaximum_hyper": 255,
+            "config_screenBrightnessSettingMinimumFloat": min_float_bits,
+            "config_screenBrightnessDimFloat": min_float_bits,
+            "config_screenBrightnessSettingDefaultFloat": default_float_bits,
+            "config_screenBrightnessSettingMaximumFloat": max_float_bits,
+        },
+        string_replacements={
+            "com.miui.passwords/com.miui.passwords.credential.provider.XiaomiCredentialProviderService": "com.google.android.gms/.auth.api.credentials.credman.service.PasswordAndPasskeyService",
+            "com.xiaomi.aon/com.xiaomi.aon.AonAttentionService": "",
+            "com.mediatek.location.lppe.main": "",
+        },
+    )
+
 def patch_miui_wm_shell():
-    log("[*] Patching Miui-WindowManager-Shell.jar to fix swipe-up gesture navigation...")
+    log("[*] Patching Miui-WindowManager-Shell.jar (swipe-up gestures & up to 7 floating windows)...")
+    src_jar = os.path.join(WORKSPACE, "pandora_extracted/system_ext/framework/Miui-WindowManager-Shell.jar")
     jar_path = os.path.join(TARGET, "system_ext/framework/Miui-WindowManager-Shell.jar")
+    if os.path.exists(src_jar):
+        shutil.copyfile(src_jar, jar_path)
     if not os.path.exists(jar_path):
         log("  Warning: Miui-WindowManager-Shell.jar not found, skipping.")
         return
@@ -1652,50 +3665,136 @@ def patch_miui_wm_shell():
     with zipfile.ZipFile(jar_path, "r") as zin:
         dex_data = zin.read("classes.dex")
 
+    patched = bytearray(dex_data)
     target = b"\x78\x01\x5a\x01\x12\x00\x0c\x0c\x6e\x20\xba\x10\xc1\x00"
-    pos = dex_data.find(target)
+    pos = patched.find(target)
     if pos != -1:
         log(f"  Found target unchecked asBinder call at offset 0x{pos:x}")
-        patched = bytearray(dex_data)
         patched[pos:pos+14] = b"\x00" * 14
-
-        # Update SHA-1 (offset 12..32)
-        patched[12:32] = hashlib.sha1(patched[32:]).digest()
-        # Update Adler32 (offset 8..12)
-        patched[8:12] = struct.pack("<I", zlib.adler32(patched[12:]) & 0xffffffff)
-
-        temp_jar = jar_path + ".tmp"
-        with zipfile.ZipFile(jar_path, "r") as zin:
-            with zipfile.ZipFile(temp_jar, "w") as zout:
-                for item in zin.infolist():
-                    if item.filename == "classes.dex":
-                        curr_pos = zout.fp.tell()
-                        header_len = 30 + len(item.filename.encode("utf-8"))
-                        pad = (4 - ((curr_pos + header_len) % 4)) % 4
-                        zinfo = zipfile.ZipInfo(item.filename, item.date_time)
-                        zinfo.compress_type = zipfile.ZIP_STORED
-                        zinfo.extra = b"\x00" * pad
-                        zout.writestr(zinfo, bytes(patched))
-                    else:
-                        zout.writestr(item, zin.read(item.filename))
-        os.replace(temp_jar, jar_path)
-        log("  Successfully patched classes.dex and zipaligned Miui-WindowManager-Shell.jar.")
     else:
-        # Check if already patched
-        if dex_data[0x498308:0x498308+14] == b"\x00" * 14:
-            log("  Miui-WindowManager-Shell.jar classes.dex is already patched.")
-        else:
-            log("  Warning: target sequence not found and not already patched!")
+        assert patched[0x498308:0x498308+14] == b"\x00" * 14, "Miui-WindowManager-Shell.jar gesture target mismatch!"
+
+    # Raise MiuiCaptionClickListener.showMaxFreeformToastIfNeeded limit from 2 -> 7
+    toast_off = 0x4464d0 + 16 + 0x5e
+    assert patched[toast_off : toast_off + 8] in (bytes.fromhex("1220350203000e00"), bytes.fromhex("1270350203000e00")), (
+        f"Unexpected showMaxFreeformToastIfNeeded bytes: {patched[toast_off:toast_off+8].hex()}"
+    )
+    patched[toast_off : toast_off + 2] = bytes.fromhex("1270")
+    log("  Raised MiuiCaptionClickListener max floating windows limit from 2 -> 7.")
+
+    patched[12:32] = hashlib.sha1(patched[32:]).digest()
+    patched[8:12] = struct.pack("<I", zlib.adler32(patched[12:]) & 0xffffffff)
+
+    temp_jar = jar_path + ".tmp"
+    with zipfile.ZipFile(jar_path, "r") as zin:
+        with zipfile.ZipFile(temp_jar, "w") as zout:
+            for item in zin.infolist():
+                if item.filename == "classes.dex":
+                    curr_pos = zout.fp.tell()
+                    header_len = 30 + len(item.filename.encode("utf-8"))
+                    pad = (4 - ((curr_pos + header_len) % 4)) % 4
+                    zinfo = zipfile.ZipInfo(item.filename, item.date_time)
+                    zinfo.compress_type = zipfile.ZIP_STORED
+                    zinfo.extra = b"\x00" * pad
+                    zout.writestr(zinfo, bytes(patched))
+                else:
+                    zout.writestr(item, zin.read(item.filename))
+    os.replace(temp_jar, jar_path)
+    os.chmod(jar_path, 0o644)
+    with zipfile.ZipFile(jar_path, "r") as z:
+        assert z.testzip() is None, "Miui-WindowManager-Shell.jar testzip failed!"
+        verify_dex_bytes(z.read("classes.dex"), "Miui-WindowManager-Shell:classes.dex")
+    log("  Successfully patched & verified Miui-WindowManager-Shell.jar.")
 
     # Remove stale oat/odex/vdex files from system_ext/framework/oat
     for arch in ["arm", "arm64"]:
         odex_dir = os.path.join(TARGET, f"system_ext/framework/oat/{arch}")
         for f in ["Miui-WindowManager-Shell.odex", "Miui-WindowManager-Shell.odex.fsv_meta",
-                  "Miui-WindowManager-Shell.vdex", "Miui-WindowManager-Shell.vdex.fsv_meta"]:
+                  "Miui-WindowManager-Shell.vdex", "Miui-WindowManager-Shell.vdex.fsv_meta",
+                  "miui-services.odex", "miui-services.odex.fsv_meta",
+                  "miui-services.vdex", "miui-services.vdex.fsv_meta"]:
             p = os.path.join(odex_dir, f)
             if os.path.exists(p):
                 os.remove(p)
                 log(f"  Removed stale oat cache: {p}")
+
+
+def patch_miui_services():
+    log("[*] Patching miui-services.jar to support up to 7 floating windows...")
+    src_jar = os.path.join(WORKSPACE, "pandora_extracted/system_ext/framework/miui-services.jar")
+    jar_path = os.path.join(TARGET, "system_ext/framework/miui-services.jar")
+    assert os.path.exists(src_jar), f"Missing {src_jar}"
+    shutil.copyfile(src_jar, jar_path)
+
+    with zipfile.ZipFile(jar_path, "r") as zin:
+        dex = bytearray(zin.read("classes.dex"))
+        dex2 = bytearray(zin.read("classes2.dex"))
+
+    # 1. classes.dex: MiuiFreeFormStackDisplayStrategy.getMaxMiuiFreeFormStackCount @ 0x5ce0ec -> return 7
+    coff = 0x5ce0ec
+    regs, ins, _, tries, _, insns = struct.unpack_from("<HHHHII", dex, coff)
+    assert regs == 7 and ins == 3 and tries == 0 and insns == 85, f"Unexpected getMaxMiuiFreeFormStackCount hdr: {regs},{ins},{tries},{insns}"
+    assert dex[coff + 16 : coff + 24] == bytes.fromhex("7100eec900000a00"), "Unexpected getMaxMiuiFreeFormStackCount prefix!"
+    struct.pack_into("<H", dex, coff + 4, 0)  # outs = 0
+    dex[coff + 16 : coff + 16 + insns * 2] = bytes.fromhex("12700f00") + b"\x00\x00" * (insns - 2)
+    dex[12:32] = hashlib.sha1(dex[32:]).digest()
+    dex[8:12] = struct.pack("<I", zlib.adler32(dex[12:]) & 0xffffffff)
+
+    # 2. classes2.dex: ThermalResourceMonitor.readTemperature() @ 0x236324 -> goto 0x0039 (return Integer.MIN_VALUE cleanly, preserving tries=5)
+    t_off = 0x236324
+    t_regs, t_ins, t_outs, t_tries, _, t_insns = struct.unpack_from("<HHHHII", dex2, t_off)
+    assert (t_regs, t_ins, t_tries, t_insns) == (6, 1, 5, 60), f"Unexpected ThermalResourceMonitor hdr: {t_regs},{t_ins},{t_tries},{t_insns}"
+    assert dex2[t_off + 16 : t_off + 24] == bytes.fromhex("22002b0f1a01c52e"), "Unexpected ThermalResourceMonitor bytes!"
+    dex2[t_off + 16 : t_off + 20] = bytes.fromhex("28390000")  # goto +0x39 -> const/high16 v0, -0x80000000; return v0
+    dex2[12:32] = hashlib.sha1(dex2[32:]).digest()
+    dex2[8:12] = struct.pack("<I", zlib.adler32(dex2[12:]) & 0xffffffff)
+
+    temp_jar = jar_path + ".tmp"
+    with zipfile.ZipFile(jar_path, "r") as zin, zipfile.ZipFile(temp_jar, "w") as zout:
+        for item in zin.infolist():
+            if item.filename in ("classes.dex", "classes2.dex"):
+                curr_pos = zout.fp.tell()
+                header_len = 30 + len(item.filename.encode("utf-8"))
+                pad = (4 - ((curr_pos + header_len) % 4)) % 4
+                zinfo = zipfile.ZipInfo(item.filename, item.date_time)
+                zinfo.compress_type = zipfile.ZIP_STORED
+                zinfo.extra = b"\x00" * pad
+                zout.writestr(zinfo, bytes(dex if item.filename == "classes.dex" else dex2))
+            else:
+                zout.writestr(item, zin.read(item.filename))
+    os.replace(temp_jar, jar_path)
+    os.chmod(jar_path, 0o644)
+    with zipfile.ZipFile(jar_path, "r") as z:
+        assert z.testzip() is None, "miui-services.jar testzip failed!"
+        verify_dex_bytes(z.read("classes.dex"), "miui-services.jar:classes.dex")
+        verify_dex_bytes(z.read("classes2.dex"), "miui-services.jar:classes2.dex")
+    log("  miui-services.jar patched cleanly (7 floating windows + silent ThermalResourceMonitor).")
+
+
+def patch_libdolbyui():
+    """Silence SurfaceFlinger DolbyVisionGraphicBufferMapper missing Gralloc 4 mapper spam in libdolbyui.so."""
+    so_path = os.path.join(TARGET, "system/lib64/libdolbyui.so")
+    if not os.path.exists(so_path):
+        return
+    src_so = os.path.join(WORKSPACE, "pandora_extracted/system/system/lib64/libdolbyui.so")
+    if os.path.exists(src_so):
+        shutil.copyfile(src_so, so_path)
+    with open(so_path, "rb") as f:
+        d = bytearray(f.read())
+    bl_patches = [
+        (0x7630, "90000094", "1f2003d5"),
+        (0x7680, "7c000094", "1f2003d5"),
+        (0x76d0, "68000094", "1f2003d5"),
+        (0x7720, "54000094", "1f2003d5"),
+        (0x7764, "43000014", "c0035fd6"),
+    ]
+    for off, exp, rep in bl_patches:
+        assert d[off : off + 4] == bytes.fromhex(exp), f"Unexpected libdolbyui bytes @ 0x{off:x}: {d[off:off+4].hex()}"
+        d[off : off + 4] = bytes.fromhex(rep)
+    with open(so_path, "wb") as f:
+        f.write(d)
+    os.chmod(so_path, 0o644)
+    log("  Silenced libdolbyui.so Gralloc mapper nullptr log spam cleanly.")
 
 def patch_keymaster_spl():
     log("Patching Keymaster 3.0 SPL alignment with bootloader & TrustZone...")
@@ -1727,6 +3826,75 @@ ea_set /lib64/hw/android.hardware.keymaster@3.0-impl-qti.so security.selinux u:o
     p = subprocess.Popen(["debugfs", "-w", VENDOR_IMG], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     p.communicate(cmds.encode())
     log("  Patched /lib64/hw/android.hardware.keymaster@3.0-impl-qti.so in vendor.img.")
+
+    # Also update /vendor/build.prop (disable FB UBWC/mdpcomp/CABL flicker, set 432 DPI, enable dual camera)
+    # and /vendor/etc/fstab.zram (1.5GB ZRAM from boot) inside vendor.img.
+    vprop_tmp = "/tmp/vendor_build_prop_v29"
+    vfstab_tmp = "/tmp/vendor_fstab_zram_v29"
+    subprocess.check_call(["debugfs", "-R", f"dump /build.prop {vprop_tmp}", VENDOR_IMG], stdout=subprocess.DEVNULL)
+    subprocess.check_call(["debugfs", "-R", f"dump /etc/fstab.zram {vfstab_tmp}", VENDOR_IMG], stdout=subprocess.DEVNULL)
+    with open(vprop_tmp, "r", encoding="utf-8", errors="ignore") as f:
+        vp = f.read()
+    vendor_updates = {
+        "dalvik.vm.heapsize": "384m",
+        "debug.renderengine.backend": "skiagl",
+        "debug.sf.disable_client_composition_cache": "1",
+        "debug.gralloc.enable_fb_ubwc": "0",
+        "vendor.gralloc.enable_fb_ubwc": "0",
+        "vendor.gralloc.disable_ubwc": "1",
+        "vendor.display.disable_blit_comp": "1",
+        "vendor.display.disable_scaler": "1",
+        "debug.enable.sglscale": "0",
+        "vendor.display.disable_skip_validate": "1",
+        "sdm.debug.disable_skip_validate": "1",
+        "debug.mdpcomp.maxlayer": "0",
+        "persist.miui.density_v2": "392",
+        "ro.sf.lcd_sec_density": "392",
+        "persist.hwc.mdpcomp.enable": "false",
+        "ro.qualcomm.cabl": "0",
+        "ro.vendor.display.cabl": "0",
+        "ro.sf.lcd_density": "392",
+        "ro.surface_flinger.max_frame_buffer_acquired_buffers": "3",
+        "persist.vendor.camera.dual.camera": "1",
+        "persist.vendor.camera.aux.camera": "1",
+        "ro.vendor.build.type": "user",
+        "ro.vendor.build.tags": "release-keys",
+        "ro.board.api_level": "27",
+        "ro.product.vendor.name": "daisy",
+        "ro.vendor.build.security_patch": "2026-06-01",
+        "ro.telephony.default_network": "9,9",
+        "ro.vendor.radio.5g": "0",
+    }
+    for k, v in vendor_updates.items():
+        pat = rf"^{re.escape(k)}=.*"
+        if re.search(pat, vp, flags=re.MULTILINE):
+            vp = re.sub(pat, f"{k}={v}", vp, flags=re.MULTILINE)
+        else:
+            vp += f"\n{k}={v}"
+    with open(vprop_tmp, "w", encoding="utf-8") as f:
+        f.write(vp.rstrip() + "\n")
+    with open(vfstab_tmp, "r", encoding="utf-8", errors="ignore") as f:
+        zf = f.read()
+    zf = re.sub(r"zramsize=[^,\s]+", "zramsize=1610612736", zf)
+    with open(vfstab_tmp, "w", encoding="utf-8") as f:
+        f.write(zf)
+    vcmds = f"""
+rm /build.prop
+write {vprop_tmp} /build.prop
+set_inode_field /build.prop mode 0100644
+set_inode_field /build.prop uid 0
+set_inode_field /build.prop gid 0
+ea_set /build.prop security.selinux u:object_r:vendor_file:s0
+rm /etc/fstab.zram
+write {vfstab_tmp} /etc/fstab.zram
+set_inode_field /etc/fstab.zram mode 0100644
+set_inode_field /etc/fstab.zram uid 0
+set_inode_field /etc/fstab.zram gid 0
+ea_set /etc/fstab.zram security.selinux u:object_r:vendor_configs_file:s0
+"""
+    pv = subprocess.Popen(["debugfs", "-w", VENDOR_IMG], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    pv.communicate(vcmds.encode())
+    log("  Updated /vendor/build.prop (zero-flicker HWC/Gralloc, 432 DPI, dual camera) & /vendor/etc/fstab.zram (1.5GB) in vendor.img.")
 
     # 2. Copy to system/lib64/hw/
     sys_km_dir = os.path.join(TARGET, "system/lib64/hw")
@@ -1806,16 +3974,23 @@ def update_init_rc_bpf():
     text = re.sub(r"on property:sys\.boot_completed=1\n[ \t]*exec_background - root root -- /system/bin/sh /system/bin/daisy_init_defaults\.sh\n*", "", text)
     text = re.sub(r"service daisy_init /system/bin/sh /system/bin/daisy_init_defaults\.sh\n(?:[ \t]+[^\n]*\n)*", "", text)
     text = re.sub(r"on property:sys\.boot_completed=1\n[ \t]*start daisy_init\n*", "", text)
+    text = re.sub(r"on boot\n[ \t]*# Native C\+\+ init writes for SDM625[^\n]*\n(?:[ \t]+[^\n]*\n)*", "", text)
     text = re.sub(r"on boot\n[ \t]*start daisy_init\n*", "", text)
 
     # Add single comprehensive APEX overlay triggers and boot defaults
     apex_overlay_triggers = """
-# HyperOS 4 Android 17 Tethering Compatibility Overlays for Kernel 4.9
+# HyperOS 4 Android 17 Tethering & SWCodec Compatibility Overlays for Kernel 4.9
 on property:apexd.status=activated
     mount none /system/framework/service-connectivity.jar /apex/com.android.tethering/javalib/service-connectivity.jar bind rec
+    mount none /system/lib64/libui.swcodec.so /apex/com.android.media.swcodec/lib64/libui.so bind rec
+    mount none /system/lib/libui.swcodec.so /apex/com.android.media.swcodec/lib/libui.so bind rec
+    mount none /system/etc/media_codecs_swcodec.xml /apex/com.android.media.swcodec/etc/media_codecs.xml bind rec
 
 on property:apexd.status=ready
     mount none /system/framework/service-connectivity.jar /apex/com.android.tethering/javalib/service-connectivity.jar bind rec
+    mount none /system/lib64/libui.swcodec.so /apex/com.android.media.swcodec/lib64/libui.so bind rec
+    mount none /system/lib/libui.swcodec.so /apex/com.android.media.swcodec/lib/libui.so bind rec
+    mount none /system/etc/media_codecs_swcodec.xml /apex/com.android.media.swcodec/etc/media_codecs.xml bind rec
 
 service daisy_init /system/bin/sh /system/bin/daisy_init_defaults.sh
     class late_start
@@ -1827,19 +4002,28 @@ service daisy_init /system/bin/sh /system/bin/daisy_init_defaults.sh
 
 on boot
     # Native C++ init writes for SDM625 CPU/GPU/eMMC/VM before SetupWizard draws frame 1
-    write /sys/block/mmcblk0/queue/read_ahead_kb 512
+    write /sys/block/mmcblk0/queue/scheduler noop
+    write /sys/block/mmcblk0/queue/read_ahead_kb 128
+    write /sys/block/mmcblk0/queue/add_random 0
     write /sys/block/mmcblk0/queue/iostats 0
     write /sys/block/mmcblk0/queue/rq_affinity 2
-    write /proc/sys/vm/swappiness 100
+    write /proc/sys/vm/swappiness 90
     write /proc/sys/vm/page-cluster 0
-    write /proc/sys/vm/extra_free_kbytes 24300
+    write /proc/sys/vm/vfs_cache_pressure 80
+    write /proc/sys/vm/extra_free_kbytes 32768
+    write /proc/sys/vm/min_free_kbytes 16384
+    write /proc/sys/vm/dirty_background_ratio 5
+    write /proc/sys/vm/dirty_ratio 15
+    write /proc/sys/kernel/sched_upmigrate 85
+    write /proc/sys/kernel/sched_downmigrate 70
+    write /proc/sys/kernel/sched_autogroup_enabled 1
     write /dev/cpuset/background/cpus 0-1
     write /dev/cpuset/system-background/cpus 0-2
     write /dev/cpuset/restricted/cpus 0-3
     write /dev/cpuset/foreground/cpus 0-7
     write /dev/cpuset/top-app/cpus 0-7
-    write /sys/module/cpu_boost/parameters/input_boost_freq "0:1401600 1:1401600 2:1401600 3:1401600 4:0 5:0 6:0 7:0"
-    write /sys/module/cpu_boost/parameters/input_boost_ms 80
+    write /sys/module/cpu_boost/parameters/input_boost_freq "0:1689600 1:1689600 2:1689600 3:1689600 4:1401600 5:1401600 6:1401600 7:1401600"
+    write /sys/module/cpu_boost/parameters/input_boost_ms 120
     write /sys/module/cpu_boost/parameters/sched_boost_on_input 1
     write /sys/class/kgsl/kgsl-3d0/devfreq/governor msm-adreno-tz
     write /sys/class/kgsl/kgsl-3d0/devfreq/polling_interval 10
@@ -1856,11 +4040,30 @@ on property:sys.boot_completed=1
 """
     text += apex_overlay_triggers
 
-    # Also add bind mount in on post-fs-data before zygote starts if present
+    # Also add bind mounts in on post-fs-data before zygote/media.swcodec start
     post_fs_target = "on post-fs-data\n"
-    post_fs_mounts = "on post-fs-data\n    mount none /system/framework/service-connectivity.jar /apex/com.android.tethering/javalib/service-connectivity.jar bind rec\n    mount none /system/lib64/hw/android.hardware.keymaster@3.0-impl-qti.so /vendor/lib64/hw/android.hardware.keymaster@3.0-impl-qti.so bind rec\n"
-    if post_fs_target in text and "mount none /system/framework/service-connectivity.jar" not in text.split(post_fs_target)[1].split("on ")[0]:
-        text = text.replace(post_fs_target, post_fs_mounts, 1)
+    swcodec_mounts = (
+        "    mount none /system/lib64/libui.swcodec.so /apex/com.android.media.swcodec/lib64/libui.so bind rec\n"
+        "    mount none /system/lib/libui.swcodec.so /apex/com.android.media.swcodec/lib/libui.so bind rec\n"
+        "    mount none /system/etc/media_codecs_swcodec.xml /apex/com.android.media.swcodec/etc/media_codecs.xml bind rec\n"
+    )
+    if post_fs_target in text:
+        post_fs_section = text.split(post_fs_target, 1)[1].split("on ", 1)[0]
+        if "mount none /system/framework/service-connectivity.jar" not in post_fs_section:
+            post_fs_mounts = (
+                "on post-fs-data\n"
+                "    mount none /system/framework/service-connectivity.jar /apex/com.android.tethering/javalib/service-connectivity.jar bind rec\n"
+                "    mount none /system/lib64/hw/android.hardware.keymaster@3.0-impl-qti.so /vendor/lib64/hw/android.hardware.keymaster@3.0-impl-qti.so bind rec\n"
+                + swcodec_mounts
+            )
+            text = text.replace(post_fs_target, post_fs_mounts, 1)
+        elif "mount none /system/lib64/libui.swcodec.so" not in post_fs_section:
+            text = text.replace(
+                "    mount none /system/framework/service-connectivity.jar /apex/com.android.tethering/javalib/service-connectivity.jar bind rec\n",
+                "    mount none /system/framework/service-connectivity.jar /apex/com.android.tethering/javalib/service-connectivity.jar bind rec\n"
+                + swcodec_mounts,
+                1,
+            )
 
     with open(init_rc_path, "w", encoding="utf-8") as f:
         f.write(text)
@@ -1895,6 +4098,17 @@ on property:sys.boot_completed=1
         with open(perfetto_rc, "w", encoding="utf-8") as f:
             f.write(pf_text)
         log("  Disabled persistent SysUI perfetto tracing in perfetto.rc.")
+
+    zygote_next_rc = os.path.join(TARGET, "system/etc/init/zygote_next.rc")
+    if os.path.exists(zygote_next_rc):
+        with open(zygote_next_rc, "r", encoding="utf-8") as f:
+            zn_text = f.read()
+        if "disabled\n" not in zn_text:
+            zn_text = zn_text.replace("socket zygote_next", "disabled\n    socket zygote_next", 1)
+        zn_text = re.sub(r"^[ \t]*start zygote_next\b", "    # start zygote_next disabled (no SELinux domain in Daisy policy)", zn_text, flags=re.MULTILINE)
+        with open(zygote_next_rc, "w", encoding="utf-8") as f:
+            f.write(zn_text)
+        log("  Disabled unmapped zygote_next autostart in zygote_next.rc.")
 
 def generate_bpf_pin_aliases(output_path):
     log("Assembling comprehensive bpf_pin_aliases binary for Android 17 BPF maps & programs...")
@@ -2632,7 +4846,7 @@ def verify_all_erofs_files_labeled(img_path):
 
 def main():
     log("=================================================================")
-    log("   HyperOS 4 Android 17 Release Final Build Pipeline (v25)          ")
+    log("   HyperOS 4 Android 17 Release Final Build Pipeline (v37)          ")
     log("   Device: Xiaomi Mi A2 Lite (daisy)                             ")
     log("   Maintainer: Riajul                                            ")
     log("=================================================================")
@@ -2642,27 +4856,38 @@ def main():
     # 1. Apply Display & Smoothness Root-Cause Fixes & SystemServer JAR Path Redirection
     log("[1/12] Applying Display, Smoothness & SystemServer Redirection Fixes...")
     patch_services_jar()
+    patch_framework_jar()
     patch_miui_framework_hiddenapi()
+    install_recompiled_boot_image()
+    patch_libdolbyui()
     patch_keymaster_spl()
     clean_pandora_displayconfigs()
     update_build_prop_performance()
     patch_miui_home()
     patch_miui_wallpaper()
     restore_miui_aod()
+    patch_aod_support()
     patch_miui_wm_shell()
+    patch_miui_services()
     patch_miui_systemui()
     patch_systemui_plugin()
     patch_incallui()
+    patch_teleservice()
     patch_settings_apk()
     patch_devices_overlay()
     patch_wifi_overlays()
+    patch_tethering_overlay()
+    patch_miui_wifi_service()
     restore_wallpaper_picker()
     remove_hyperai_services()
+    patch_v28_apps_and_splash()
+    install_gallery_and_files()
     setup_light_theme_wallpapers()
 
-    # 2. Apply ConnectivityService & LocalNetEventListener Bytecode & Native Patches
-    log("[2/12] Applying ConnectivityService & LocalNetEventListener Neutralization...")
+    # 2. Apply ConnectivityService & SWCodec Compatibility Patches
+    log("[2/12] Applying ConnectivityService & SWCodec Compatibility Patches...")
     patch_connectivity_service()
+    patch_swcodec_libui()
 
     # 3. Apply Complete Font System Fixes
     log("[3/12] Applying Complete Font System Fixes (Eliminate Font NPE)...")
@@ -2801,7 +5026,7 @@ def main():
         "com.android.ondevicepersonalization.apex",
         "com.android.uprobestats.apex",
         "com.android.uwb.apex",
-        "com.android.virt.apex"
+        "com.android.virt.apex",
     ]
     for ea in expected_apexes:
         p = os.path.join(apex_dir, ea)
@@ -2842,7 +5067,11 @@ def main():
         "/system/etc/fonts\\.xml                                       u:object_r:system_file:s0",
         "/system/etc/font_fallback\\.xml                               u:object_r:system_file:s0",
         "/system/framework/service-connectivity\\.jar                   u:object_r:system_file:s0",
+        "/system/lib64/libui\\.swcodec\\.so                           u:object_r:system_file:s0",
+        "/system/lib/libui\\.swcodec\\.so                             u:object_r:system_file:s0",
+        "/system/etc/media_codecs_swcodec\\.xml                       u:object_r:system_file:s0",
         "/system/lib64/libvip_channel\\.so                           u:object_r:system_file:s0",
+        "/system/lib64/libmievent\\.so                               u:object_r:system_file:s0",
     ]
 
     vendor_fc = "/tmp/vendor_fc_v21"
@@ -2878,7 +5107,7 @@ def main():
     cmd = [
         "mkfs.erofs",
         "-zlz4hc,12",
-        "-T", "1795069230",
+        "-T", "1795069260",
         "--all-root",
         f"--file-contexts={combined_fc}",
         SYSTEM_IMG,
@@ -2902,12 +5131,24 @@ def main():
 
     check_paths = [
         ("/system/bin/init", "u:object_r:init_exec:s0"),
+        ("/system/bin/bpfloader", "u:object_r:bpfloader_exec:s0"),
         ("/system/bin/wificond", "u:object_r:wificond_exec:s0"),
         ("/system/bin/bpf_pin_aliases", "u:object_r:bpfloader_exec:s0"),
+        ("/system/bin/daisy_init_defaults.sh", "u:object_r:toolbox_exec:s0"),
+        ("/system/etc/daisy_init_defaults.sh", "u:object_r:system_file:s0"),
         ("/system/apex/com.android.virt.apex", "u:object_r:system_file:s0"),
+        ("/product/priv-app/MIUIGalleryGlobal/MIUIGalleryGlobal.apk", "u:object_r:system_file:s0"),
+        ("/product/app/FilesGoogle/FilesGoogle.apk", "u:object_r:system_file:s0"),
+        ("/product/etc/permissions/privapp-permissions-miui-gallery.xml", "u:object_r:system_file:s0"),
         ("/system/etc/fonts.xml", "u:object_r:system_file:s0"),
         ("/system/etc/font_fallback.xml", "u:object_r:system_file:s0"),
         ("/system/framework/service-connectivity.jar", "u:object_r:system_file:s0"),
+        ("/system/lib64/libui.swcodec.so", "u:object_r:system_file:s0"),
+        ("/system/lib/libui.swcodec.so", "u:object_r:system_file:s0"),
+        ("/system/etc/media_codecs_swcodec.xml", "u:object_r:system_file:s0"),
+        ("/system_ext/priv-app/MIUIBiometric/MIUIBiometric.apk", "u:object_r:system_file:s0"),
+        ("/product/app/MediaViewer/MediaViewer.apk", "u:object_r:system_file:s0"),
+        ("/product/app/MIUIXiaomiAccount/MIUIXiaomiAccount.apk", "u:object_r:system_file:s0"),
     ]
 
     proof_lines = []
@@ -2950,6 +5191,15 @@ def main():
     subprocess.check_call(["unzip", "-t", FINAL_ZIP])
     log("  Zip archive verified cleanly (0 CRC errors)!")
 
+    if os.path.exists(ALIAS_ZIP) or os.path.islink(ALIAS_ZIP):
+        os.remove(ALIAS_ZIP)
+    try:
+        os.link(FINAL_ZIP, ALIAS_ZIP)
+        log(f"  Linked release alias: {ALIAS_ZIP} -> {os.path.basename(FINAL_ZIP)}")
+    except OSError:
+        shutil.copyfile(FINAL_ZIP, ALIAS_ZIP)
+        log(f"  Copied release alias: {ALIAS_ZIP}")
+
     # Checksums and reports
     log("Generating Checksums and Final Build Report...")
     duration = time.time() - start_time
@@ -2959,11 +5209,11 @@ def main():
     ven_hash = sha256_file(VENDOR_IMG)
 
     build_report = f"""================================================================================
-HYPEROS 4 (ANDROID 17) XIAOMI MI A2 LITE (DAISY) - V19 BUILD REPORT
+HYPEROS 4 (ANDROID 17) XIAOMI MI A2 LITE (DAISY) - V28 BUILD REPORT
 ================================================================================
 Device: Xiaomi Mi A2 Lite (daisy)
 Target OS: HyperOS 4 (Android 17 / Baklava)
-Build Type: v21-Minimal (Exhaustive Android 17 BPF Map & Program Audit & Native Kernel 4.9 Alignment)
+Build Type: v28-Release (WebView Boot Fix, Visible LCD AOD, Native MiuiCamera + arm64)
 Maintainer: Riajul
 Build Duration: {duration:.2f} seconds
 Build Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}
@@ -3095,7 +5345,7 @@ However, during service initialization in `ConnectivityServiceInitializer`:
     log(f"  Wrote {CHANGES_MD}")
 
     log("=================================================================")
-    log("   HyperOS 4 v21-Minimal Build Completed Successfully!           ")
+    log("   HyperOS 4 v34 Release Build Completed Successfully!           ")
     log(f"   Final ZIP: {FINAL_ZIP} ({final_size/(1024*1024):.2f} MB)")
     log("=================================================================")
 
